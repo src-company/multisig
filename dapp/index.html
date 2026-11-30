@@ -8316,6 +8316,33 @@ function seedYouAsOwner(c){
   c.owners[0].addr = you;
   c.owners[0].label = 'YOU';
 }
+// The quantum-safe option on the create screen. Testnets only, and inert
+// unless PQExecutor is listed for the chain (checked again at deploy). The
+// owners become the hybrid wallet signers, each with a post-quantum key; the
+// vault is born locked down, its only owner PQExecutor.
+function renderCreatePQ(c){
+  const n = NETS[c.net];
+  if(!n || !n.test) return '';
+  const you = getYou();
+  const pending = you ? pqPendingKey(n.id, you) : null;
+  const toggle = `<div style="margin-top:20px"><span class="lbl">QUANTUM-SAFE <span class="dim">&middot; EXPERIMENTAL &middot; TESTNET</span></span>
+    <div style="display:flex;align-items:center;gap:12px;margin-top:8px;flex-wrap:wrap">
+      <button class="btn ${c.pq?"btn-fill":"btn-outline"}" aria-pressed="${!!c.pq}" style="padding:0 16px;font-size:10px" onclick="S.cf.pq=!S.cf.pq;if(S.cf.pq){S.cf.clone=[];S.cf.fastPath=false}render()">${c.pq?"ENABLED":"DISABLED"}</button>
+      <span style="font-size:10px;color:var(--d);line-height:1.5">Hash-based signing through PQExecutor, in hybrid mode: every action needs the owners' post-quantum keys and their wallets</span>
+    </div>`;
+  if(!c.pq) return toggle + '</div>';
+  const mine = pending
+    ? `<div class="policy-note" style="margin:8px 0 0">YOUR PUBLIC KEY (SHARE WITH THE CREATOR IF YOU ARE A CO-OWNER):<br><span class="mono" style="word-break:break-all">${esc(pending.publicKey)}</span></div>`
+    : `<button class="btn btn-outline" style="margin-top:8px;padding:0 16px;font-size:10px" onclick="pqCreatePendingKey()">CREATE MY POST-QUANTUM KEY</button>`;
+  const rows = c.owners.map((o, i) => {
+    const isYou = you && String(o.addr).trim().toLowerCase() === String(you).toLowerCase();
+    if(isYou) return `<div class="policy-note" style="margin:6px 0 0">OWNER ${i+1}: ${pending ? 'USES YOUR KEY FROM THIS BROWSER' : 'CREATE YOUR KEY ABOVE'}</div>`;
+    return `<input class="inp" id="cf-pq-${i}" aria-label="Owner ${i+1} post-quantum public key" placeholder="OWNER ${i+1} POST-QUANTUM PUBLIC KEY (0x...)" value="${esc(o.pqKey||'')}" oninput="S.cf.owners[${i}].pqKey=this.value.trim()">`;
+  }).join('');
+  return toggle + mine + `<div style="margin-top:8px">${rows}</div>
+    <div class="policy-note" style="margin:8px 0 0">Born locked down: the vault's only owner is PQExecutor. Deploys to one chain. Co-owners open the vault by its address and press ADOPT in Admin &rarr; QUANTUM.</div></div>`;
+}
+
 function renderCreate(mob){
   syncCreateNet();
   seedYouAsOwner(S.cf);
@@ -8395,6 +8422,7 @@ ${/* The same consequence line the ADMIN tab states, and this is the more
                </div>`
             : `<div style="font-size:10px;color:var(--d);line-height:1.6;margin-top:10px">Set a timelock delay below to let unanimous signers execute instantly.</div>`}
         </div>
+        ${renderCreatePQ(c)}
       </div>
       <div style="margin-top:26px">
         <span class="lbl" id="lbl-cf-delay">DELAY</span>
@@ -8436,7 +8464,8 @@ NETWORK     ${net.name} (${net.id})
 TOKENS      ${toks.join(", ")}
 FACTORY     <a href="${explorerBase}/address/${FACTORY}" target="_blank" rel="noopener" style="color:var(--a);text-decoration:none;border-bottom:1px solid var(--ln)">${FACTORY.slice(0,10)}...${FACTORY.slice(-4)}</a>
 EXECUTOR    ${ds>0?`<a href="${explorerBase}/address/${TIMELOCK_EXECUTOR}" target="_blank" rel="noopener" style="color:var(--a);text-decoration:none;border-bottom:1px solid var(--ln)">${TIMELOCK_EXECUTOR}</a>`:"NONE &mdash; UNLOCKED VAULT"}
-METHOD      ${(c.fastPath&&ds>0)||c.wns?"createWithCalls()":"create()"}</div><div class="sep"></div>`:""}
+METHOD      ${(c.fastPath&&ds>0)||c.wns||c.pq?"createWithCalls()":"create()"}${c.pq?`
+QUANTUM     PQExecutor, hybrid, locked down`:""}</div><div class="sep"></div>`:""}
       <span class="lbl" id="lbl-network">NETWORK</span>
       <div class="net-panel" role="group" aria-labelledby="lbl-network">${NETS.map((n,i)=>{const on=c.net===i,t=DEMO_TOKENS[n.name]||["ETH"];return`<div>
         <button type="button" class="net-row${on?" on":""}"${on?' aria-current="true"':''} onclick="S.cf.net=${i};S.cf.netPicked=true;S.cf.clone=(S.cf.clone||[]).filter(x=>x!==${i});render()">
@@ -11143,6 +11172,45 @@ function pqVaultsInBrowser(chainId, owner) {
   return out;
 }
 
+// A key made before its vault exists — for creating a quantum-safe vault, or
+// for a co-owner sharing their public key with its creator. One per chain and
+// owner; SLH-DSA is stateless, so the same key may serve several vaults.
+function pqPendingSlot(chainId, owner) {
+  return 'ms_pq_pending_' + Number(chainId) + '_' + String(owner).toLowerCase();
+}
+function pqPendingKey(chainId, owner) {
+  try {
+    const k = JSON.parse(lsGet(pqPendingSlot(chainId, owner)) || 'null');
+    return k && typeof k.publicKey === 'string' && typeof k.secretKey === 'string' ? k : null;
+  } catch (e) { return null; }
+}
+async function pqCreatePendingKey() {
+  const you = getYou();
+  if (!you) { flash('CONNECT A WALLET FIRST'); return; }
+  const chainId = (NETS[S.cf.net] || {}).id;
+  if (pqPendingKey(chainId, you)) return;
+  try { await loadPQ(); } catch (e) { flash(e.message); return; }
+  const kp = window.SlhDsa.keygen();
+  lsSet(pqPendingSlot(chainId, you), JSON.stringify({
+    scheme: 'slhdsa-sha2-128s', publicKey: window.HashSig.toHex(kp.publicKey),
+    secretKey: window.HashSig.toHex(kp.secretKey), createdAt: Math.floor(Date.now() / 1000),
+  }));
+  flash('POST-QUANTUM KEY CREATED IN THIS BROWSER — SHARE ITS PUBLIC KEY WITH THE VAULT\'S CREATOR', 6000);
+  render();
+}
+// Files a pending key under a vault, once the vault lists it.
+function pqAdoptPending(chainId, vault, owner) {
+  const k = pqPendingKey(chainId, owner);
+  if (!k || pqLocalKey(chainId, vault, owner)) return false;
+  lsSet(pqKeySlot(chainId, vault, owner), JSON.stringify(k));
+  return true;
+}
+function doPQAdopt() {
+  const v = S.vaults[S.sel];
+  const you = getYou();
+  if (v && you && pqAdoptPending(S.chainId, v.address, you)) { flash('KEY ADOPTED FOR THIS VAULT'); render(); }
+}
+
 // Registry rows for a vault, re-verified against the vault's on-chain owners
 // and this chain's verifiers. Returns { rows, byOwner } with only valid rows.
 function pqVerifiedRows(rows, chainId, vault, owners, dep) {
@@ -11484,6 +11552,7 @@ function renderPQOperating(v, st, dep, locked) {
     <div class="row"><span>KEYS</span><span>${s.threshold} OF ${s.keys.length} POST-QUANTUM SIGNATURES${s.ecdsaThreshold ? ` + ${s.ecdsaThreshold} OF ${s.ecdsaSigners.length} WALLET SIGNATURES (HYBRID)` : ''}</span></div>
     <div class="row"><span>TIMELOCK</span><span>${s.delay ? esc(String(s.delay)) + 'S' : 'NONE'}</span></div>
     <div class="row"><span>YOU</span><span>${myIdx >= 0 ? 'KEY #' + myIdx + ' IN THIS BROWSER' : 'NO VAULT KEY IN THIS BROWSER'}${isHybridSigner ? ' · HYBRID SIGNER' : ''}</span></div>
+    ${myIdx < 0 && you && pqMyKeyIndex(s, pqPendingKey(S.chainId, you)) >= 0 ? `<div class="admin-note">THIS VAULT LISTS THE PENDING KEY IN THIS BROWSER.</div><button class="btn btn-fill btn-w" onclick="doPQAdopt()">ADOPT KEY FOR THIS VAULT</button>` : ''}
     ${locked ? '' : `<div class="admin-note">THE EXECUTOR IS INSTALLED BUT THE VAULT IS NOT LOCKED DOWN: ITS CURRENT OWNERS CAN STILL ACT ALONE.</div><button class="btn btn-fill btn-w" onclick="doPQLock()">PROPOSE LOCK NOW</button>`}
     ${pending.length ? `<div class="admin-note">${pending.length} ENTR${pending.length === 1 ? 'Y' : 'IES'} WAITING IN THE VAULT'S OWN QUEUE.</div><button class="btn btn-w" onclick="doPQCancelWalletEntries()">PROPOSE CANCELLING THEM</button>` : ''}`;
   const form = `<div class="sec"><span>NEW TRANSACTION</span><span class="line"></span></div>
@@ -12896,6 +12965,19 @@ async function mineVanitySalt(factory, impl, caller, rps, avoid) {
 // takes one. Answering this question against the wrong chain is worse than not
 // answering it: "false" there condemns a good vault, and "true" blesses an
 // address on a chain nobody asked about.
+// A quantum-safe deploy is only what was asked for if the executor holds the
+// keys, threshold and hybrid signers that were configured.
+async function pqConfigMatches(addr, pq, rp) {
+  const x = new ethers.Contract(pq.executor, window.PQExec.ABI, rp);
+  const [cfg, keys, signers] = await Promise.all([x.configs(addr), x.getKeys(addr), x.getEcdsaSigners(addr)]);
+  if(Number(cfg[0]) !== pq.threshold || Number(cfg[3]) !== pq.threshold) return false;
+  const haveKeys = keys.map(k => String(k[2]).toLowerCase());
+  if(haveKeys.length !== pq.keys.length || !haveKeys.every((k, i) => k === pq.keys[i])) return false;
+  const haveSigners = signers.map(a => String(a).toLowerCase());
+  const wantSigners = pq.signers.slice().sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
+  return haveSigners.length === wantSigners.length && haveSigners.every((a, i) => a === wantSigners[i]);
+}
+
 async function vaultMatchesCtx(addr, ctx, rp){
   try {
     const ms = new ethers.Contract(addr, MULTISIG_ABI, rp || provider);
@@ -12905,7 +12987,9 @@ async function vaultMatchesCtx(addr, ctx, rp){
     if(String(ex).toLowerCase() !== String(ctx.executor).toLowerCase()) return false;
     const have = ow.map(a => String(a).toLowerCase()).sort();
     const want = ctx.resolvedOwners.map(a => a.toLowerCase()).sort();
-    return have.length === want.length && have.every((v, i) => v === want[i]);
+    if(!(have.length === want.length && have.every((v, i) => v === want[i]))) return false;
+    if(ctx.pq) return await pqConfigMatches(addr, ctx.pq, rp || provider);
+    return true;
   } catch(_) { return null; }
 }
 
@@ -13204,6 +13288,33 @@ function renderResumeBanner(){
   </div>`;
 }
 
+// Builds the quantum-safe part of a deploy: every owner needs a well-formed
+// SLH-DSA public key (the connected account's own from this browser), and the
+// executor and verifier must have code on the chain. Returns { ok, why, ctx }.
+async function pqDeployContext(pairs, thresh, dep, chainId, connectedAddress) {
+  const keys = [];
+  for(const p of pairs) {
+    let pk = String(p.pqKey || '').trim().toLowerCase();
+    if(p.addr.toLowerCase() === String(connectedAddress).toLowerCase()) {
+      const mine = pqPendingKey(chainId, connectedAddress);
+      if(!mine) return { ok: false, why: 'CREATE YOUR POST-QUANTUM KEY FIRST' };
+      pk = mine.publicKey.toLowerCase();
+    }
+    if(!/^0x[0-9a-f]{64}$/.test(pk)) return { ok: false, why: 'EVERY OWNER NEEDS A POST-QUANTUM PUBLIC KEY (32 BYTES)' };
+    keys.push({ verifier: dep.verifiers.slhdsa, publicKey: pk, owner: p.addr.toLowerCase() });
+  }
+  if(new Set(keys.map(k => k.publicKey)).size !== keys.length) return { ok: false, why: 'TWO OWNERS HAVE THE SAME POST-QUANTUM KEY' };
+  const owners = pairs.map(p => p.addr);
+  let cfg;
+  try {
+    cfg = window.PQExec.configureData({ keys, threshold: thresh, ecdsaSigners: owners, ecdsaThreshold: thresh });
+  } catch(e) { return { ok: false, why: e.message }; }
+  const rp = makeProvider(chainId);
+  const [ex, vf] = await Promise.all([rp.getCode(dep.executor), rp.getCode(dep.verifiers.slhdsa)]).catch(() => ['0x', '0x']);
+  if(ex === '0x' || vf === '0x') return { ok: false, why: 'PQEXECUTOR OR ITS VERIFIER IS NOT ON THIS CHAIN' };
+  return { ok: true, ctx: { executor: dep.executor, configure: cfg.data, threshold: thresh, signers: owners.map(a => a.toLowerCase()), keys: cfg.keys.map(k => k.publicKey) } };
+}
+
 async function prodDeploy() {
   const w = requireSigner(); if(!w) return;
   const { signer, addr: connectedAddress } = w;
@@ -13230,6 +13341,7 @@ async function prodDeploy() {
     pairs = await Promise.all(valid.map(async o => ({
       addr: assertPreviewed(o.addr, await resolveName(o.addr), OWNER_NS_CHAIN),
       label: o.label || '',
+      pqKey: o.pqKey || '',
     })));
   } catch(e) {
     flash(`OWNER: ${e.shortMessage || e.message}`);
@@ -13295,12 +13407,28 @@ async function prodDeploy() {
     ? { label: wnsLabel, full: wnsFullName(wnsLabel), id: wnsSubId(wnsLabel) }
     : null;
 
+  // Quantum-safe: the form's owners become PQExecutor's hybrid signers, each
+  // with a post-quantum key, and the vault is born locked down — its only
+  // owner the executor, threshold 1 — with configure() as an init call.
+  let pqCtx = null;
+  if(c.pq) {
+    if(chains.length !== 1 || !chains[0].test) { flash('A QUANTUM-SAFE VAULT DEPLOYS TO ONE TESTNET'); return; }
+    try { await loadPQ(); } catch(e) { flash(e.message); return; }
+    const dep = window.PQExec.deployment(chains[0].id);
+    if(!dep) { flash('PQEXECUTOR IS NOT DEPLOYED ON THIS CHAIN YET'); return; }
+    const pq = await pqDeployContext(pairs, thresh, dep, chains[0].id, connectedAddress);
+    if(!pq.ok) { flash(pq.why); return; }
+    pqCtx = pq.ctx;
+  }
+
   // Deploy context shared across chains + retries.
   const run = ++_deployRun;
   S.deploy = {
     run, chains,
     steps: chains.map(n => ({ id:n.id, name:n.name, status:'pending' })),
-    ctx: { resolvedOwners, del, thresh, executor, wantForward, ownerLabels, connectedAddress, cfName: c.name || null, salt:null, minedAddr:null, deployerIsOwner, fastPathVoid, wns },
+    ctx: pqCtx
+      ? { resolvedOwners: [pqCtx.executor], del, thresh: 1, executor: pqCtx.executor, wantForward: false, ownerLabels: ['PQEXECUTOR'], connectedAddress, cfName: c.name || null, salt:null, minedAddr:null, deployerIsOwner: false, fastPathVoid: false, wns: null, pq: pqCtx }
+      : { resolvedOwners, del, thresh, executor, wantForward, ownerLabels, connectedAddress, cfName: c.name || null, salt:null, minedAddr:null, deployerIsOwner, fastPathVoid, wns },
     phase:'preflight', address:null, done:false, lastVaultAddr:null, wnsAvail:null,
     // Where the app was pointed when this run began — see _finishDeploy.
     startChainId: S.chainId,
@@ -13334,7 +13462,9 @@ function deployGasEstimate(ctx, chainId) {
   const owners = (ctx && ctx.resolvedOwners ? ctx.resolvedOwners.length : 1);
   const wnsHere = !!(ctx && ctx.wns) && (chainId == null || Number(chainId) === WNS_CHAIN_ID);
   const initCalls = (ctx && ctx.wantForward ? 1 : 0) + (wnsHere ? 2 : 0);
-  return 150000n + BigInt(owners) * 30000n + BigInt(initCalls) * 70000n;
+  // configure(): one storage write per key and per hybrid signer, plus its own call.
+  const pqGas = ctx && ctx.pq ? 120000n + BigInt(ctx.pq.keys.length) * 90000n + BigInt(ctx.pq.signers.length) * 50000n : 0n;
+  return 150000n + BigInt(owners) * 30000n + BigInt(initCalls) * 70000n + pqGas;
 }
 
 // Two facts per chain that cannot change while this page is open: the factory is
@@ -13581,6 +13711,9 @@ async function waitForWalletChain(id, tries=8, gap=400){
 // screen shows. What must not be blank is the row itself, which is the only thing
 // standing between an owner and a vault they cannot find.
 async function _recordDeployedVault(step, addr, ctx, block, txHash, chainId, rp){
+  // The creator's pending key is now this vault's: file it, so the vault is
+  // found in this browser and can be operated at once.
+  if(ctx && ctx.pq) pqAdoptPending(chainId, addr, ctx.connectedAddress);
   try {
     const ms = new ethers.Contract(addr, MULTISIG_ABI, rp || provider);
     const onchainNonce = Number(await ms.nonce());
@@ -13790,6 +13923,7 @@ async function deployOnChain(k){
     // chain without it is a call to a codeless address, which succeeds, mints
     // nothing and reports nothing.
     const initCalls = [];
+    if(ctx.pq) initCalls.push({ target: ctx.pq.executor, value: 0, data: ctx.pq.configure });
     if(ctx.wantForward) initCalls.push({ target: TIMELOCK_EXECUTOR, value: 0,
       data: tlIface.encodeFunctionData('enableForward', [true]) });
     if(ctx.wns && net.id === WNS_CHAIN_ID){

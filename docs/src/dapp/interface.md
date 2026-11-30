@@ -384,9 +384,36 @@ operate it.
   - **Propose cancelling them** clears entries still waiting in the vault's
     own queue.
 
-To create a quantum-safe vault from scratch, create it normally, then run the
-upgrade from the QUANTUM tab. On a vault without a timelock it executes
-immediately. A dedicated option in the create flow is not built yet.
+### Creating a quantum-safe vault
+
+On a testnet, Create has a **QUANTUM-SAFE** option. With it enabled:
+
+- **Keys.** Each owner needs a post-quantum public key.
+  - Your own comes from this browser: **CREATE MY POST-QUANTUM KEY** makes a
+    key not yet tied to any vault, and shows its public half.
+  - A co-owner does the same in their browser and sends you that public key,
+    which you paste into their row.
+- **The vault.** It is born locked down. Its only owner is `PQExecutor`, at
+  threshold 1. `configure()` runs as an init call of the same `createWithCalls`
+  transaction, setting:
+  - the owners' keys;
+  - the form's threshold;
+  - hybrid mode, with the form's owners as the wallet signers.
+- **Single chain.** It deploys to one testnet. Cloning and the instant-execution
+  path are turned off.
+- **Checks.** Before signing, the app checks that the executor and the SLH-DSA
+  verifier have code on the chain, that every owner has a well-formed key, and
+  that no two owners share one. After deploy, the read-back also confirms the
+  executor holds exactly those keys, that threshold and those signers.
+- **Your key.** The creator's key is filed under the new vault automatically.
+- **Co-owners.** A co-owner opens the vault by its address. Admin → QUANTUM
+  then offers **ADOPT KEY FOR THIS VAULT** when the vault lists the key in
+  their browser, and from then on the vault appears in their list.
+
+A co-owner's key is only as good as the channel it was sent over, so compare
+it out of band. Once the vault exists, each co-owner's QUANTUM tab shows
+whether the vault lists the key in their browser, which is a check they can
+make themselves.
 
 Under the interim plan the feature is not switched on anywhere: no deployment
 is listed in `pqexecutor.js` until `PQExecutor` is deployed after its external

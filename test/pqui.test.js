@@ -62,8 +62,12 @@ vm.runInContext(`
   function esc(s) { return String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'); }
   var NETS = [{ name: 'ETHEREUM', id: 1 }, { name: 'SEPOLIA', id: 11155111, test: true }];
   var ethers = globalThis.ethers;
+  var CODE = '0x60';
+  function makeProvider() { return { getCode: async () => CODE }; }
+  var WNS_CHAIN_ID = 1;
 `, Object.assign(sandbox, { STORE }));
-const NEEDED = ['pqTestnet', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS'];
+const NEEDED = ['pqTestnet', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS',
+  'pqPendingSlot', 'pqPendingKey', 'pqAdoptPending', 'pqDeployContext', 'renderCreatePQ', 'deployGasEstimate'];
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + NEEDED.map(n => `globalThis.${n} = ${n};`).join('\n'), sandbox);
 const { PQExec, ethers } = sandbox;
 
@@ -201,4 +205,66 @@ test('your key: create, then register, then registered', () => {
   const html = sandbox.renderPQ(vault(), false);
   assert.match(html, /STORED IN THIS BROWSER AND REGISTERED/);
   assert.doesNotMatch(html, /REGISTER MY KEY/);
+});
+
+// ── create a quantum-safe vault ──────────────────────────────────────────
+
+test('a pending key is filed under a vault once, and never over an existing one', () => {
+  const owner = OWNERS[1];
+  assert.strictEqual(sandbox.pqAdoptPending(11155111, VAULT, owner), false);
+  STORE[sandbox.pqPendingSlot(11155111, owner)] = JSON.stringify({ publicKey: '0x' + '02'.repeat(32), secretKey: '0x01' });
+  assert.strictEqual(sandbox.pqAdoptPending(11155111, VAULT, owner), true);
+  assert.strictEqual(sandbox.pqLocalKey(11155111, VAULT, owner).publicKey, '0x' + '02'.repeat(32));
+  STORE[sandbox.pqPendingSlot(11155111, owner)] = JSON.stringify({ publicKey: '0x' + '03'.repeat(32), secretKey: '0x01' });
+  assert.strictEqual(sandbox.pqAdoptPending(11155111, VAULT, owner), false, 'an existing vault key is kept');
+  assert.strictEqual(sandbox.pqLocalKey(11155111, VAULT, owner).publicKey, '0x' + '02'.repeat(32));
+  delete STORE[sandbox.pqPendingSlot(11155111, owner)];
+  delete STORE[sandbox.pqKeySlot(11155111, VAULT, owner)];
+});
+
+test('the deploy context needs a key for every owner and builds the hybrid configure', async () => {
+  const me = OWNERS[0];
+  const co = OWNERS[1];
+  const pairs = [{ addr: me, pqKey: '' }, { addr: co, pqKey: '0x' + '0b'.repeat(32) }];
+  let r = await sandbox.pqDeployContext(pairs, 2, DEP, 11155111, me);
+  assert.strictEqual(r.ok, false);
+  assert.match(r.why, /CREATE YOUR POST-QUANTUM KEY/);
+  STORE[sandbox.pqPendingSlot(11155111, me)] = JSON.stringify({ publicKey: '0x' + '0a'.repeat(32), secretKey: '0x01' });
+  r = await sandbox.pqDeployContext([{ addr: me }, { addr: co, pqKey: 'nope' }], 2, DEP, 11155111, me);
+  assert.match(r.why, /EVERY OWNER NEEDS/);
+  r = await sandbox.pqDeployContext([{ addr: me }, { addr: co, pqKey: '0x' + '0a'.repeat(32) }], 2, DEP, 11155111, me);
+  assert.match(r.why, /SAME POST-QUANTUM KEY/);
+  vm.runInContext(`CODE = '0x';`, sandbox);
+  r = await sandbox.pqDeployContext(pairs, 2, DEP, 11155111, me);
+  assert.match(r.why, /NOT ON THIS CHAIN/);
+  vm.runInContext(`CODE = '0x60';`, sandbox);
+  r = await sandbox.pqDeployContext(pairs, 2, DEP, 11155111, me);
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.ctx.executor, DEP.executor);
+  const cfg = new ethers.Interface(PQExec.ABI).decodeFunctionData('configure', r.ctx.configure);
+  assert.strictEqual(Number(cfg[1]), 2);
+  assert.strictEqual(Number(cfg[3]), 2, 'hybrid threshold is the form threshold');
+  assert.deepStrictEqual([...cfg[2]].map((a) => a.toLowerCase()).sort(), [me, co].map((a) => a.toLowerCase()).sort());
+  assert.deepStrictEqual([...cfg[0]].map((k) => k[1]).sort(), ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)].sort());
+  delete STORE[sandbox.pqPendingSlot(11155111, me)];
+});
+
+test('the create option appears only on testnets and asks for keys when enabled', () => {
+  vm.runInContext(`you = ${JSON.stringify(OWNERS[0])};`, sandbox);
+  const form = (net, pq) => ({ net, pq, owners: [{ addr: OWNERS[0] }, { addr: OWNERS[1], pqKey: '' }] });
+  assert.strictEqual(sandbox.renderCreatePQ(form(0, true)), '');
+  let html = sandbox.renderCreatePQ(form(1, false));
+  assert.match(html, /QUANTUM-SAFE/);
+  assert.doesNotMatch(html, /cf-pq-/);
+  html = sandbox.renderCreatePQ(form(1, true));
+  assert.match(html, /CREATE MY POST-QUANTUM KEY/);
+  assert.match(html, /id="cf-pq-1"/);
+  assert.doesNotMatch(html, /id="cf-pq-0"/, 'your own row uses the key in this browser');
+});
+
+test('the gas estimate covers configure on a quantum-safe deploy', () => {
+  const base = { resolvedOwners: [DEP.executor], wantForward: false, wns: null };
+  const plain = sandbox.deployGasEstimate(base, 11155111);
+  const pq = sandbox.deployGasEstimate({ ...base, pq: { keys: ['a', 'b'], signers: ['x', 'y'] } }, 11155111);
+  assert.ok(pq > plain + 300000n);
 });
