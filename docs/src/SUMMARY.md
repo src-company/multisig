@@ -34,4 +34,5 @@
   - [SpendingAllowance](src/mods/SpendingAllowance.sol/contract.SpendingAllowance.md)
   - [SocialRecovery](src/mods/SocialRecovery.sol/contract.SocialRecovery.md)
   - [DeadmanSwitch](src/mods/DeadmanSwitch.sol/contract.DeadmanSwitch.md)
+  - [HashSigExecutor](src/mods/HashSigExecutor.sol/contract.HashSigExecutor.md)
   - [IMultisig](src/mods/interfaces/IMultisig.sol/interface.IMultisig.md)
