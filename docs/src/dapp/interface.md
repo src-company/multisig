@@ -314,3 +314,109 @@ When `delay > 0`, an INSTANT EXECUTION toggle enables the fast path at deploy ti
 which routes the deployment through
 [`createWithCalls()`](../protocol/deployment.md#deploying-with-module-setup) to call
 `enableForward(true)` on the `TimelockExecutor` as a post-init step.
+
+## Post-quantum (experimental, testnets)
+
+On testnets, Admin has a **QUANTUM** tab for moving a vault to
+[`PQExecutor`](../protocol/modules.md#pqexecutor), the hash-based (post-quantum)
+executor. The tab loads its scripts only when opened (`hashsig.js`, the
+vendored SLH-DSA bundle and `pqexecutor.js`). It does nothing on a chain until
+`PQExecutor` is deployed there and listed in `pqexecutor.js`.
+
+The flow, in this first phase:
+
+1. **Each owner creates a key.** **CREATE MY POST-QUANTUM KEY** generates a
+   stateless SLH-DSA (FIPS 205) key in this browser, stored per chain, vault
+   and owner. Because the scheme is stateless, a copy is a backup, not a
+   hazard: **EXPORT BACKUP** saves it as a file. The app never overwrites a
+   stored key.
+2. **Each owner registers it.** **REGISTER MY KEY** signs a `PQKey`
+   attestation with the owner's wallet, binding vault, verifier, public key
+   and time. The proposals service admits it only after recovering the signer
+   and checking `isOwner()` on chain.
+3. **Anyone proposes the upgrade.** Once every current owner has a key whose
+   attestation verifies against the vault's **on-chain** owner list, **PROPOSE
+   POST-QUANTUM UPGRADE** raises one ordinary proposal. It is signed, queued
+   and executed like any other. In one batch it:
+   - configures the executor in hybrid mode, so every later action needs both
+     the owners' post-quantum keys and their current wallets;
+   - installs it;
+   - locks the vault down and, in the same step, cancels whatever is pending
+     in the vault's own queue (`lockSelf`, which reads the live owner list).
+
+Keys read back from the database are re-verified in the browser before they
+go into a proposal, so a stored row cannot substitute anyone's key for an
+owner's.
+
+### Operating a vault on PQExecutor
+
+Once a vault's executor is `PQExecutor`, the QUANTUM tab becomes the place to
+operate it.
+
+- **Finding the vault.** After lockdown the vault's only on-chain owner is
+  the executor, so the coordination record no longer lists your account as an
+  owner. The app also loads every vault this browser holds your post-quantum
+  key for. It keeps a vault in your list only if its sole on-chain owner is
+  its own executor **and** this browser holds your key for it, so the listing
+  never rests on the database's word.
+- **State from the chain.** The executor's threshold, keys, hybrid signers,
+  timelock and epoch are all read from the chain.
+- **Proposals.** Proposals and their signatures come from the coordination
+  service. Every digest is recomputed from the proposal's own fields, and
+  every signature is verified in the browser before it counts:
+  - SLH-DSA signatures are checked against the on-chain key;
+  - wallet signatures must recover to a signer in the on-chain hybrid set.
+- **Status from the chain.** Status is collecting signatures, queued, ready,
+  lapsed, closed, stale or expired, read from the executor's queue, nonce and
+  epoch.
+- **New transaction.** Enter a target, an amount and optional calldata. The
+  app signs with your post-quantum key, which takes a few seconds in the
+  browser. If you are a hybrid signer, your wallet also signs the same typed
+  data.
+- **The other actions:**
+  - **Sign** adds your signatures to someone else's proposal.
+  - **Submit** appears once enough valid signatures are collected.
+  - **Release** sends a matured entry, and anyone may press it.
+  - **Propose cancel** stops a queued entry, as an immediate brake once
+    signed.
+  - **Propose lock now** appears if the executor is installed but the vault
+    is not yet locked down. The lock lists every entry pending in the vault's
+    own queue and cancels them in the same transaction. It is valid for seven
+    days.
+  - **Propose cancelling them** clears entries still waiting in the vault's
+    own queue.
+
+### Creating a quantum-safe vault
+
+On a testnet, Create has a **QUANTUM-SAFE** option. With it enabled:
+
+- **Keys.** Each owner needs a post-quantum public key.
+  - Your own comes from this browser: **CREATE MY POST-QUANTUM KEY** makes a
+    key not yet tied to any vault, and shows its public half.
+  - A co-owner does the same in their browser and sends you that public key,
+    which you paste into their row.
+- **The vault.** It is born locked down. Its only owner is `PQExecutor`, at
+  threshold 1. `configure()` runs as an init call of the same `createWithCalls`
+  transaction, setting:
+  - the owners' keys;
+  - the form's threshold;
+  - hybrid mode, with the form's owners as the wallet signers.
+- **Single chain.** It deploys to one testnet. Cloning and the instant-execution
+  path are turned off.
+- **Checks.** Before signing, the app checks that the executor and the SLH-DSA
+  verifier have code on the chain, that every owner has a well-formed key, and
+  that no two owners share one. After deploy, the read-back also confirms the
+  executor holds exactly those keys, that threshold and those signers.
+- **Your key.** The creator's key is filed under the new vault automatically.
+- **Co-owners.** A co-owner opens the vault by its address. Admin → QUANTUM
+  then offers **ADOPT KEY FOR THIS VAULT** when the vault lists the key in
+  their browser, and from then on the vault appears in their list.
+
+A co-owner's key is only as good as the channel it was sent over, so compare
+it out of band. Once the vault exists, each co-owner's QUANTUM tab shows
+whether the vault lists the key in their browser, which is a check they can
+make themselves.
+
+Under the interim plan the feature is not switched on anywhere: no deployment
+is listed in `pqexecutor.js` until `PQExecutor` is deployed after its external
+audit.

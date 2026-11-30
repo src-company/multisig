@@ -28,7 +28,7 @@
   'use strict';
 
   const KEY_TUPLE = 'tuple(address verifier, bytes publicKey)';
-  const STORED_KEY_TUPLE = 'tuple(address verifier, bytes32 id, bytes publicKey)';
+  const STORED_KEY_TUPLE = 'tuple(address verifier, bytes32 id, bytes publicKey, bytes32 codehash)';
   const SIG_TUPLE = 'tuple(uint256 key, bytes signature)';
 
   const ABI = [
@@ -37,8 +37,11 @@
     'function executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline)',
     'function cancel(address multisig, bytes32[] hashes, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
     'function cancelWallet(address multisig, bytes32[] txHashes, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
-    'function lockWallet(address multisig, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
-    'function lockSelf()',
+    'function lockWallet(address multisig, bytes32[] txHashes, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function lockSelf(bytes32[] txHashes)',
+    'function approveWallet(address multisig, bytes32 hash, bool ok, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function deconfigure()',
+    'function queuedUntil(address multisig, bytes32 hash) view returns (uint256)',
     'function approveEcdsa(address multisig, bytes32 hash, bool ok)',
     'function ecdsaApproved(address multisig, address signer, bytes32 hash) view returns (bool)',
     'function effectiveDelay(address multisig) view returns (uint256)',
@@ -53,7 +56,8 @@
     'function getExecuteHash(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline) view returns (bytes32)',
     'function getCancelHash(address multisig, bytes32[] hashes, uint32 epoch) view returns (bytes32)',
     'function getCancelWalletHash(address multisig, bytes32[] txHashes, uint32 epoch) view returns (bytes32)',
-    'function getLockHash(address multisig, uint32 nonce, uint32 epoch) view returns (bytes32)',
+    'function getLockHash(address multisig, bytes32[] txHashes, uint32 epoch, uint48 deadline) view returns (bytes32)',
+    'function getApproveWalletHash(address multisig, bytes32 hash, bool ok, uint32 nonce, uint32 epoch, uint48 deadline) view returns (bytes32)',
     'event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 epoch)',
     'event HybridConfigured(address indexed multisig, uint256 signers, uint16 ecdsaThreshold)',
     'event Executed(address indexed multisig, bytes32 indexed hash, uint32 nonce)',
@@ -61,6 +65,7 @@
     'event Cancelled(address indexed multisig, bytes32 indexed hash)',
     'event WalletCancelled(address indexed multisig, bytes32 indexed txHash)',
     'event WalletLocked(address indexed multisig, uint256 ownersRemoved)',
+    'event WalletApproved(address indexed multisig, bytes32 indexed hash, bool ok)',
   ];
 
   // The wallet functions the plans call (src/Multisig.sol).
@@ -196,16 +201,26 @@
     };
   }
 
-  /** Typed data for PQExecutor.lockWallet (immediate lockdown; consumes the nonce). */
+  /**
+   * Typed data for PQExecutor.lockWallet: immediate lockdown that also cancels
+   * the listed wallet-queue entries (strictly ascending). No nonce; a deadline.
+   */
   function lockTypedData(p) {
     return {
       domain: domain(p.chainId, p.executor),
       types: { PQLockWallet: [
-        { name: 'multisig', type: 'address' }, { name: 'nonce', type: 'uint32' }, { name: 'epoch', type: 'uint32' },
+        { name: 'multisig', type: 'address' }, { name: 'txHashes', type: 'bytes32[]' },
+        { name: 'epoch', type: 'uint32' }, { name: 'deadline', type: 'uint48' },
       ] },
       primaryType: 'PQLockWallet',
-      message: { multisig: p.multisig, nonce: p.nonce, epoch: p.epoch },
+      message: { multisig: p.multisig, txHashes: p.txHashes, epoch: p.epoch, deadline: p.deadline },
     };
+  }
+
+  /** Strictly ascending, de-duplicated copy of a hash list, as the contract requires. */
+  function ascending(hashes) {
+    const out = [...new Set((hashes || []).map((h) => String(h).toLowerCase()))];
+    return out.sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
   }
 
   function hashTyped(t) {
@@ -293,15 +308,220 @@
     call(p.wallet, w.encodeFunctionData('setExecutor', [p.executor]));
     // The executor locks the wallet from LIVE state (it reads getOwners()
     // itself), so an owner list left short in this proposal cannot leave
-    // anyone behind with sole ECDSA control.
-    call(p.executor, x.encodeFunctionData('lockSelf', []));
-    for (const h of p.pending || []) call(p.wallet, w.encodeFunctionData('cancelQueued', [h]));
+    // anyone behind with sole ECDSA control — and cancels the pending
+    // wallet-queue entries in the same call.
+    call(p.executor, x.encodeFunctionData('lockSelf', [ascending(p.pending)]));
     return {
       to: p.wallet,
       value: 0,
       keys: cfg.keys,
       data: w.encodeFunctionData('batch', [targets, targets.map(() => 0), datas]),
     };
+  }
+
+  // ── deployments ───────────────────────────────────────────────────────
+  // CreateX CREATE3 addresses (script/DeployPQ.s.sol): deterministic from the
+  // deployer and salt, the same on every chain, so they are known before
+  // deployment. The interface offers post-quantum features on a chain only
+  // when the executor here has code there; until then this is inert.
+  // Sepolia: deployed 2026-11-30, code hashes checked against this build.
+  const DEPLOYMENTS = {
+    11155111: {
+      executor: '0x00000000b6283E903Fb49E8734609676d494c2cE',
+      verifiers: {
+        slhdsa: '0x5Ce3A739757323aF403Be00E0C574b9ecABcCD42',
+        wots: '0xFf4d11415B8040F965a70EDe921F50E3374640d5',
+        targetsum: '0xb0136049cEA46bD07333feeDC5a2f116cc5a4Cd4',
+      },
+    },
+  };
+
+  /** The deployment for a chain, or null if post-quantum isn't offered there. */
+  function deployment(chainId) {
+    const d = DEPLOYMENTS[Number(chainId)];
+    return d && d.executor ? d : null;
+  }
+
+  // ── key registry ──────────────────────────────────────────────────────
+  // Owners publish the hash-based public key they will use (db pq_keys),
+  // each with an EIP-712 PQKey attestation signed by their wallet over the
+  // vault's own domain. The service checks it on the way in; this file checks
+  // it again on the way out, because a key put into an upgrade on the
+  // database's word could be an attacker's.
+
+  const PQ_KEY_TYPES = { PQKey: [
+    { name: 'vault', type: 'address' }, { name: 'verifier', type: 'address' },
+    { name: 'publicKey', type: 'bytes' }, { name: 'issuedAt', type: 'uint64' },
+  ] };
+
+  /** Typed data an owner signs to register a key: { domain, types, primaryType, message }. */
+  function keyAttestationTypedData(p) {
+    const vault = String(p.wallet).toLowerCase();
+    return {
+      domain: { name: 'Multisig', version: '1', chainId: Number(p.chainId), verifyingContract: vault },
+      types: PQ_KEY_TYPES,
+      primaryType: 'PQKey',
+      message: { vault, verifier: String(p.verifier).toLowerCase(), publicKey: String(p.publicKey).toLowerCase(), issuedAt: p.issuedAt },
+    };
+  }
+
+  /**
+   * Checks one registry row: the attestation recovers to the row's owner, that
+   * owner is one of `owners` (read from chain, not the database), and the
+   * verifier is one this chain's deployment lists. Returns false, never throws.
+   */
+  function verifyKeyAttestation(row, ctx) {
+    try {
+      const allowed = Object.values(ctx.verifiers || {}).map((a) => String(a).toLowerCase());
+      const owner = String(row.owner).toLowerCase();
+      if (!ctx.owners.some((o) => String(o).toLowerCase() === owner)) return false;
+      if (!allowed.includes(String(row.verifier).toLowerCase())) return false;
+      const t = keyAttestationTypedData({
+        chainId: ctx.chainId, wallet: ctx.wallet, verifier: row.verifier, publicKey: row.public_key, issuedAt: Number(row.issued_at),
+      });
+      const signer = ethers().verifyTypedData(t.domain, t.types, t.message, row.attestation);
+      return signer.toLowerCase() === owner;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * The upgrade a wallet's owners can propose once each has registered a key.
+   * Every row is re-verified; it refuses unless EVERY current owner has a valid
+   * key, so nobody is silently left out of the post-quantum key set. The
+   * post-quantum threshold and the hybrid ECDSA set default to the wallet's own
+   * threshold and owners. Returns { plan, keys, missing } — plan is null while
+   * any owner is missing.
+   */
+  function upgradeFromRegistry(p) {
+    const d = p.deployment;
+    if (!d) throw new Error('PQExec: post-quantum is not offered on this chain');
+    const ctx = { chainId: p.chainId, wallet: p.wallet, owners: p.owners, verifiers: d.verifiers };
+    const byOwner = {};
+    for (const row of p.rows || []) {
+      if (verifyKeyAttestation(row, ctx)) byOwner[String(row.owner).toLowerCase()] = row;
+    }
+    const missing = p.owners.filter((o) => !byOwner[String(o).toLowerCase()]);
+    if (missing.length) return { plan: null, keys: [], missing };
+    const keys = p.owners.map((o) => {
+      const r = byOwner[String(o).toLowerCase()];
+      return { verifier: r.verifier, publicKey: r.public_key, owner: String(o).toLowerCase() };
+    });
+    const plan = safeDefaultUpgrade({
+      wallet: p.wallet, executor: d.executor, owners: p.owners, walletThreshold: p.walletThreshold,
+      keys, threshold: Math.min(p.walletThreshold, MAX_THRESHOLD), pending: p.pending || [],
+    });
+    return { plan, keys: plan.keys, missing: [] };
+  }
+
+  // ── operating a locked wallet ─────────────────────────────────────────
+  // Proposals live in the coordination database (pq_proposals, with
+  // pq_signatures), admitted by the service only after it has checked the
+  // first signature on chain. None of that is believed here: the digest is
+  // recomputed from the row's own fields, and every signature is verified
+  // against keys and signers read from the chain before it counts.
+
+  /** Typed data a proposal row signs, from its own fields. ctx: { chainId, executor, multisig }. */
+  function proposalTypedData(row, ctx) {
+    const base = { chainId: Number(ctx.chainId), executor: ctx.executor, multisig: ctx.multisig, epoch: Number(row.epoch) };
+    switch (row.kind) {
+      case 'execute':
+        return executeTypedData({
+          ...base, target: row.target, value: String(row.value), data: row.call_data,
+          nonce: Number(row.nonce), deadline: Number(row.deadline),
+        });
+      case 'cancel': return cancelTypedData({ ...base, hashes: row.hashes });
+      case 'cancelWallet': return cancelWalletTypedData({ ...base, txHashes: row.hashes });
+      case 'lock': return lockTypedData({ ...base, txHashes: row.hashes || [], deadline: Number(row.deadline) });
+      default: throw new Error('PQExec: unknown proposal kind');
+    }
+  }
+
+  /** The digest a stored proposal row signs, from its own fields. */
+  function proposalDigest(row, ctx) {
+    return hashTyped(proposalTypedData(row, ctx));
+  }
+
+  function bytesOf(h) {
+    if (typeof h !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(h)) throw new Error('PQExec: bad hex');
+    const b = new Uint8Array((h.length - 2) / 2);
+    for (let i = 0; i < b.length; i++) b[i] = parseInt(h.substr(2 + 2 * i, 2), 16);
+    return b;
+  }
+
+  /**
+   * The signatures on a proposal that verify here, against chain state:
+   * state = { keys: [{ verifier, id, publicKey }], ecdsaSigners: [address] }.
+   * A post-quantum signature counts only for an SLH-DSA key (the scheme this
+   * interface signs with), only if its stored signer is that key's id, and
+   * only if it verifies; an ECDSA one only if it recovers to its stored signer
+   * and that signer is in the on-chain hybrid set. libs = { SlhDsa }.
+   * Returns { pq: [{ keyIndex, signature }], ecdsa: [{ signer, signature }] }.
+   */
+  function verifiedSignatures(sigs, digest, state, dep, libs) {
+    const out = { pq: [], ecdsa: [] };
+    const slh = String(dep.verifiers.slhdsa).toLowerCase();
+    const signers = (state.ecdsaSigners || []).map((a) => String(a).toLowerCase());
+    const seenKey = new Set(), seenSigner = new Set();
+    for (const s of sigs || []) {
+      try {
+        if (s.kind === 'pq') {
+          const i = Number(s.key_index);
+          const k = state.keys[i];
+          if (!k || seenKey.has(i)) continue;
+          if (String(k.verifier).toLowerCase() !== slh) continue;
+          if (String(s.signer).toLowerCase() !== String(k.id).toLowerCase()) continue;
+          if (!libs.SlhDsa.verify(bytesOf(k.publicKey), bytesOf(digest), bytesOf(s.signature))) continue;
+          seenKey.add(i);
+          out.pq.push({ keyIndex: i, signature: s.signature });
+        } else if (s.kind === 'ecdsa') {
+          const who = ethers().recoverAddress(digest, s.signature).toLowerCase();
+          if (who !== String(s.signer).toLowerCase() || !signers.includes(who) || seenSigner.has(who)) continue;
+          seenSigner.add(who);
+          out.ecdsa.push({ signer: who, signature: s.signature });
+        }
+      } catch (e) { /* an unverifiable signature simply does not count */ }
+    }
+    return out;
+  }
+
+  /**
+   * A submittable bundle from verified signatures, or how many are missing.
+   * state = { threshold, ecdsaThreshold }. Returns
+   * { ready, sigs: [{ key, signature }], ecdsa: hex, needPQ, needECDSA }.
+   */
+  function bundleFrom(verified, state) {
+    const pq = verified.pq.slice().sort((a, b) => a.keyIndex - b.keyIndex).slice(0, Number(state.threshold));
+    const ec = verified.ecdsa.slice().sort((a, b) => (BigInt(a.signer) < BigInt(b.signer) ? -1 : 1)).slice(0, Number(state.ecdsaThreshold));
+    const needPQ = Math.max(0, Number(state.threshold) - pq.length);
+    const needECDSA = Math.max(0, Number(state.ecdsaThreshold) - ec.length);
+    return {
+      ready: needPQ === 0 && needECDSA === 0,
+      sigs: pq.map((x) => ({ key: x.keyIndex, signature: x.signature })),
+      ecdsa: ec.length ? root.HashSig.packEcdsa(ec.map((x) => ({ signer: x.signer, signature: x.signature }))) : '0x',
+      needPQ, needECDSA,
+    };
+  }
+
+  /** Calldata to submit a proposal with a ready bundle. */
+  function submitData(row, multisig, bundle) {
+    const iface = new (ethers().Interface)(ABI);
+    switch (row.kind) {
+      case 'execute':
+        return iface.encodeFunctionData('execute', [multisig, row.target, String(row.value), row.call_data, Number(row.deadline), bundle.sigs, bundle.ecdsa]);
+      case 'cancel': return iface.encodeFunctionData('cancel', [multisig, row.hashes, bundle.sigs, bundle.ecdsa]);
+      case 'cancelWallet': return iface.encodeFunctionData('cancelWallet', [multisig, row.hashes, bundle.sigs, bundle.ecdsa]);
+      case 'lock': return iface.encodeFunctionData('lockWallet', [multisig, row.hashes || [], Number(row.deadline), bundle.sigs, bundle.ecdsa]);
+      default: throw new Error('PQExec: unknown proposal kind');
+    }
+  }
+
+  /** Calldata to release a matured execute entry (permissionless). */
+  function executeQueuedData(row, multisig) {
+    return new (ethers().Interface)(ABI).encodeFunctionData('executeQueued', [
+      multisig, row.target, String(row.value), row.call_data, Number(row.nonce), Number(row.epoch), Number(row.deadline),
+    ]);
   }
 
   root.PQExec = {
@@ -314,5 +534,7 @@
     cancelWalletDigest: (p) => hashTyped(cancelWalletTypedData(p)),
     packEcdsa: (entries) => root.HashSig.packEcdsa(entries),
     safeDefaultNewWallet, safeDefaultUpgrade, walletSalt,
+    DEPLOYMENTS, deployment, PQ_KEY_TYPES, keyAttestationTypedData, verifyKeyAttestation, upgradeFromRegistry,
+    proposalTypedData, proposalDigest, verifiedSignatures, bundleFrom, submitData, executeQueuedData, ascending,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

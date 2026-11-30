@@ -1483,12 +1483,12 @@ BEGIN
           'signed_add_signature', 'signed_remove_signature',
           'cancel_tx', 'prune_tx', 'reconcile_tx',
           'mark_executed', 'mark_queued', 'confirm_queued', 'confirm_executed',
-          'register_wallet')
+          'register_wallet', 'put_pq_key', 'put_pq_proposal', 'put_pq_signature')
         AND has_function_privilege('anon', p.oid, 'EXECUTE'));
   EXCEPTION WHEN others THEN writes_ok := false;
   END;
   RETURN jsonb_build_object(
-    'schema_version', 20260909,
+    'schema_version', 20261201,
     'roles_applied', roles_ok,
     'writes_verified', writes_ok,
     'conflict_indexes', conflict_ok);
@@ -2109,3 +2109,234 @@ RETURNS TABLE (descriptor text, confirmed boolean, at bigint, sig text) AS $$
   ORDER BY v.confirmed DESC, v.created_at DESC LIMIT 200;
 $$ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp;
 
+
+-- ── POST-QUANTUM KEYS ───────────────────────────────────────
+-- The hash-based public key each owner will use under PQExecutor, published so
+-- co-owners can assemble the upgrade that installs it. A key is only as good as
+-- the claim that it is the owner's, so every row carries the owner's own EIP-712
+-- `PQKey` attestation over the vault's domain: the service admits a row only
+-- after recovering the signer and checking isOwner() on chain, and every client
+-- re-verifies the attestation before it puts a key into a proposal. Nothing here
+-- is believed on the database's word; a row can be stale but cannot substitute
+-- an attacker's key for an owner's.
+CREATE TABLE IF NOT EXISTS pq_keys (
+  wallet_id   uuid NOT NULL REFERENCES wallets ON DELETE CASCADE,
+  owner       text NOT NULL CHECK (owner ~ '^0x[0-9a-f]{40}$'),
+  verifier    text NOT NULL CHECK (verifier ~ '^0x[0-9a-f]{40}$'),
+  public_key  text NOT NULL CHECK (public_key ~ '^0x([0-9a-f]{2}){1,256}$'),
+  issued_at   bigint NOT NULL,
+  attestation text NOT NULL CHECK (attestation ~ '^0x[0-9a-f]{130}$'),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (wallet_id, owner)
+);
+ALTER TABLE pq_keys ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS pq_keys_read ON pq_keys;
+CREATE POLICY pq_keys_read ON pq_keys FOR SELECT USING (true);
+
+CREATE OR REPLACE FUNCTION put_pq_key(
+  p_wallet_id uuid, p_owner text, p_verifier text, p_public_key text,
+  p_issued_at bigint, p_attestation text
+) RETURNS void AS $$
+BEGIN
+  IF coalesce(nullif(current_setting('request.jwt.claims', true), '')::jsonb->>'role', '') <> 'metadata_writer' THEN
+    RAISE EXCEPTION 'A verified owner signature is required' USING ERRCODE = '42501';
+  END IF;
+  -- Keyed on the owner, as put_btc_handle: only the service calls this.
+  PERFORM rate_gate('pq_key:' || p_owner, 30, interval '1 minute');
+  -- Only a newer attestation replaces an older one, so an owner's earlier key
+  -- cannot be posted back over the one they replaced it with.
+  INSERT INTO pq_keys (wallet_id, owner, verifier, public_key, issued_at, attestation)
+  VALUES (p_wallet_id, p_owner, p_verifier, p_public_key, p_issued_at, p_attestation)
+  ON CONFLICT (wallet_id, owner) DO UPDATE SET
+    verifier = EXCLUDED.verifier, public_key = EXCLUDED.public_key,
+    issued_at = EXCLUDED.issued_at, attestation = EXCLUDED.attestation, updated_at = now()
+  WHERE EXCLUDED.issued_at > pq_keys.issued_at;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'A newer key is already registered for this owner' USING ERRCODE = '23505';
+  END IF;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp;
+
+
+-- ── POST-QUANTUM PROPOSALS ──────────────────────────────────
+-- PQExecutor actions being signed: one row per proposal, identified by its
+-- module digest (EIP-712 under PQExecutor/1 at the executor), and the
+-- signatures collected on it until a bundle can be submitted. Written only by
+-- api/proposals.cjs, which rebuilds the digest from these exact fields, checks
+-- epoch, nonce window and deadline against the module on chain, and verifies
+-- every signature — a post-quantum one by calling the key's own verifier, an
+-- ECDSA one by recovery and isEcdsaSigner(). Readable by anyone: the module
+-- re-verifies everything at submission, so a row is coordination, never proof.
+--
+-- The column shapes per kind:
+--   execute       nonce, epoch, deadline, target, value, call_data
+--   lock          nonce, epoch
+--   cancel,
+--   cancelWallet  hashes, epoch
+CREATE TABLE IF NOT EXISTS pq_proposals (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  wallet_id   uuid NOT NULL REFERENCES wallets ON DELETE CASCADE,
+  chain_id    int NOT NULL,
+  kind        text NOT NULL CHECK (kind IN ('execute', 'cancel', 'cancelWallet', 'lock')),
+  nonce       int CHECK (nonce >= 0),
+  epoch       int NOT NULL CHECK (epoch >= 0),
+  deadline    bigint CHECK (deadline > 0),
+  target      text CHECK (target ~ '^0x[0-9a-f]{40}$'),
+  value       numeric CHECK (value >= 0 AND value = trunc(value)),
+  call_data   text CHECK (call_data ~ '^0x([0-9a-f]{2})*$' AND length(call_data) <= 65536),
+  -- A CHECK cannot run a subquery, so each element is matched through the
+  -- joined string; array_position rules out a NULL element, which
+  -- array_to_string would silently skip.
+  -- Empty only for a lock (which may cancel no wallet-queue entries); the
+  -- kind shape below requires at least one for a cancel.
+  hashes      text[] CHECK (cardinality(hashes) <= 64 AND (cardinality(hashes) = 0 OR (
+                array_ndims(hashes) = 1
+                AND array_position(hashes, NULL) IS NULL
+                AND array_to_string(hashes, ',') ~ '^0x[0-9a-f]{64}(,0x[0-9a-f]{64})*$'))),
+  digest      text NOT NULL CHECK (digest ~ '^0x[0-9a-f]{64}$'),
+  description text CHECK (length(description) <= 256),
+  proposed_by text CHECK (proposed_by ~ '^0x([0-9a-f]{40}|[0-9a-f]{64})$'),
+  proposed_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (wallet_id, digest),
+  CONSTRAINT pq_proposals_kind_shape CHECK (CASE kind
+    WHEN 'execute' THEN nonce IS NOT NULL AND deadline IS NOT NULL AND target IS NOT NULL
+                        AND value IS NOT NULL AND call_data IS NOT NULL AND hashes IS NULL
+    WHEN 'lock'    THEN nonce IS NULL AND deadline IS NOT NULL AND target IS NULL
+                        AND value IS NULL AND call_data IS NULL AND hashes IS NOT NULL
+    ELSE                nonce IS NULL AND deadline IS NULL AND target IS NULL
+                        AND value IS NULL AND call_data IS NULL AND hashes IS NOT NULL
+                        AND cardinality(hashes) >= 1
+  END)
+);
+CREATE INDEX IF NOT EXISTS idx_pq_proposals_wallet ON pq_proposals (wallet_id, proposed_at DESC);
+ALTER TABLE pq_proposals ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS pq_proposals_read ON pq_proposals;
+CREATE POLICY pq_proposals_read ON pq_proposals FOR SELECT USING (true);
+
+-- signer is the key's id (keccak256(abi.encode(verifier, publicKey)), as
+-- PQExecutor computes it) for a post-quantum signature and the recovered
+-- address for an ECDSA one; both are derived by the service, never supplied.
+-- One row per signer: a re-sign replaces.
+CREATE TABLE IF NOT EXISTS pq_signatures (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  proposal_id uuid NOT NULL REFERENCES pq_proposals ON DELETE CASCADE,
+  kind        text NOT NULL CHECK (kind IN ('pq', 'ecdsa')),
+  signer      text NOT NULL,
+  key_index   int,
+  signature   text NOT NULL,
+  signed_at   timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (proposal_id, kind, signer),
+  CONSTRAINT pq_signatures_kind_shape CHECK (CASE kind
+    WHEN 'pq' THEN signer ~ '^0x[0-9a-f]{64}$' AND key_index BETWEEN 0 AND 255
+                   AND signature ~ '^0x([0-9a-f]{2})+$' AND length(signature) <= 32770
+    ELSE           signer ~ '^0x[0-9a-f]{40}$' AND key_index IS NULL
+                   AND signature ~ '^0x[0-9a-f]{130}$'
+  END)
+);
+ALTER TABLE pq_signatures ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS pq_signatures_read ON pq_signatures;
+CREATE POLICY pq_signatures_read ON pq_signatures FOR SELECT USING (true);
+
+-- The proposal, if absent, and its first signature, atomically. Idempotent on
+-- (wallet_id, digest): a retry, or a second signer proposing the same action,
+-- lands on the existing row and adds a signature to it. proposed_by and
+-- description are the first proposer's and are not rewritten.
+CREATE OR REPLACE FUNCTION put_pq_proposal(
+  p_wallet_id uuid, p_chain_id int, p_kind text, p_nonce int, p_epoch int, p_deadline bigint,
+  p_target text, p_value numeric, p_call_data text, p_hashes text[], p_digest text,
+  p_description text, p_sig_kind text, p_signer text, p_key_index int, p_signature text
+) RETURNS uuid AS $$
+DECLARE
+  p_id uuid;
+  existing pq_proposals%ROWTYPE;
+BEGIN
+  IF coalesce(nullif(current_setting('request.jwt.claims', true), '')::jsonb->>'role', '') <> 'proposal_writer' THEN
+    RAISE EXCEPTION 'A verified signature is required' USING ERRCODE = '42501';
+  END IF;
+  IF p_chain_id IS DISTINCT FROM (SELECT chain_id FROM wallets WHERE id = p_wallet_id) THEN
+    RAISE EXCEPTION 'Chain id does not match this vault';
+  END IF;
+  p_digest := lower(p_digest); p_signer := lower(p_signer);
+  p_target := lower(p_target); p_call_data := lower(p_call_data);
+  PERFORM rate_gate('pq_propose:' || p_wallet_id::text, 60, interval '1 minute');
+
+  SELECT * INTO existing FROM pq_proposals WHERE wallet_id = p_wallet_id AND digest = p_digest FOR UPDATE;
+  IF FOUND THEN
+    -- The digest commits to every field, so a mismatch means a row nobody
+    -- verified; refuse rather than sign it.
+    IF existing.kind IS DISTINCT FROM p_kind OR existing.nonce IS DISTINCT FROM p_nonce
+       OR existing.epoch IS DISTINCT FROM p_epoch OR existing.deadline IS DISTINCT FROM p_deadline
+       OR existing.target IS DISTINCT FROM p_target OR existing.value IS DISTINCT FROM p_value
+       OR existing.call_data IS DISTINCT FROM p_call_data OR existing.hashes IS DISTINCT FROM p_hashes THEN
+      RAISE EXCEPTION 'Stored proposal conflicts with the signed one';
+    END IF;
+    p_id := existing.id;
+  ELSE
+    IF (SELECT count(*) FROM pq_proposals WHERE wallet_id = p_wallet_id) >= 2000 THEN
+      RAISE EXCEPTION 'Too many post-quantum proposals recorded for this vault' USING ERRCODE = '54000';
+    END IF;
+    INSERT INTO pq_proposals (wallet_id, chain_id, kind, nonce, epoch, deadline, target, value,
+                              call_data, hashes, digest, description, proposed_by)
+    VALUES (p_wallet_id, p_chain_id, p_kind, p_nonce, p_epoch, p_deadline, p_target, p_value,
+            p_call_data, p_hashes, p_digest, p_description, p_signer)
+    ON CONFLICT (wallet_id, digest) DO NOTHING
+    RETURNING id INTO p_id;
+    IF p_id IS NULL THEN
+      -- Lost a race to an identical insert; the digest makes it the same row.
+      SELECT id INTO p_id FROM pq_proposals WHERE wallet_id = p_wallet_id AND digest = p_digest;
+    END IF;
+  END IF;
+
+  INSERT INTO pq_signatures (proposal_id, kind, signer, key_index, signature)
+  VALUES (p_id, p_sig_kind, p_signer, p_key_index, lower(p_signature))
+  ON CONFLICT (proposal_id, kind, signer) DO UPDATE SET
+    key_index = EXCLUDED.key_index, signature = EXCLUDED.signature, signed_at = now();
+  RETURN p_id;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp;
+
+-- One signature on an existing proposal; a re-sign by the same signer
+-- replaces. Returns the proposal's signature count.
+CREATE OR REPLACE FUNCTION put_pq_signature(
+  p_proposal_id uuid, p_kind text, p_signer text, p_key_index int, p_signature text
+) RETURNS int AS $$
+DECLARE n int;
+BEGIN
+  IF coalesce(nullif(current_setting('request.jwt.claims', true), '')::jsonb->>'role', '') <> 'proposal_writer' THEN
+    RAISE EXCEPTION 'A verified signature is required' USING ERRCODE = '42501';
+  END IF;
+  PERFORM 1 FROM pq_proposals WHERE id = p_proposal_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Proposal not found';
+  END IF;
+  PERFORM rate_gate('pq_sig:' || p_proposal_id::text, 120, interval '1 minute');
+  -- 32 keys and 32 ECDSA signers per wallet (PQExecutor.MAX_KEYS), and the
+  -- service admits only current ones, so this is a backstop.
+  IF (SELECT count(*) FROM pq_signatures WHERE proposal_id = p_proposal_id) >= 128
+     AND NOT EXISTS (SELECT 1 FROM pq_signatures WHERE proposal_id = p_proposal_id
+                       AND kind = p_kind AND signer = lower(p_signer)) THEN
+    RAISE EXCEPTION 'Too many signatures on this proposal' USING ERRCODE = '54000';
+  END IF;
+  INSERT INTO pq_signatures (proposal_id, kind, signer, key_index, signature)
+  VALUES (p_proposal_id, p_kind, lower(p_signer), p_key_index, lower(p_signature))
+  ON CONFLICT (proposal_id, kind, signer) DO UPDATE SET
+    key_index = EXCLUDED.key_index, signature = EXCLUDED.signature, signed_at = now();
+  SELECT count(*) INTO n FROM pq_signatures WHERE proposal_id = p_proposal_id;
+  RETURN n;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp;
+
+-- Never reachable between applying this file and roles.sql, even on a fresh
+-- database: the catalog revoke loop above runs before these are created.
+REVOKE ALL ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION put_pq_signature(uuid, text, text, int, text) FROM PUBLIC;
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+    REVOKE ALL ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) FROM anon;
+    REVOKE ALL ON FUNCTION put_pq_signature(uuid, text, text, int, text) FROM anon;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proposal_writer') THEN
+    GRANT EXECUTE ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) TO proposal_writer;
+    GRANT EXECUTE ON FUNCTION put_pq_signature(uuid, text, text, int, text) TO proposal_writer;
+  END IF;
+END $$;

@@ -372,3 +372,24 @@ REVOKE ALL ON FUNCTION btc_vaults_for(text, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION put_btc_vault(text, text, text, text, boolean, bigint, text) TO metadata_writer;
 GRANT EXECUTE ON FUNCTION btc_vaults_for(text, text) TO metadata_writer;
 
+
+-- Post-quantum keys: written only by the service that has checked the owner's
+-- PQKey attestation, read by anyone — a key is public, and its attestation is
+-- re-verified by every client that uses it.
+REVOKE ALL ON pq_keys FROM PUBLIC, anon;
+GRANT SELECT ON pq_keys TO anon;
+REVOKE ALL ON FUNCTION put_pq_key(uuid, text, text, text, bigint, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION put_pq_key(uuid, text, text, text, bigint, text) TO metadata_writer;
+
+-- Post-quantum proposals: written only by the service after it has rebuilt the
+-- PQExecutor digest and verified the signature on chain (the key's verifier,
+-- or isEcdsaSigner for a hybrid ECDSA signer); read by anyone, including a
+-- session's reader role, which the dapp sends on every read once signed in.
+-- The module re-verifies every signature at submission.
+REVOKE ALL ON pq_proposals, pq_signatures FROM PUBLIC, anon;
+GRANT SELECT ON pq_proposals, pq_signatures TO anon;
+GRANT SELECT ON pq_keys, pq_proposals, pq_signatures TO reader;
+REVOKE ALL ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION put_pq_signature(uuid, text, text, int, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) TO proposal_writer;
+GRANT EXECUTE ON FUNCTION put_pq_signature(uuid, text, text, int, text) TO proposal_writer;
