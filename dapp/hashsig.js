@@ -612,10 +612,25 @@
     return hashTyped(cancelWalletTypedData(p));
   }
 
+  // PQExecutor encodings for this scheme (src/mods/verifiers/WotsXmssVerifier.sol):
+  // the same keys and signatures as HashSigExecutor, as ABI-encoded bytes.
+
+  /** publicKey bytes for a PQExecutor KeyInput: abi.encode(seed, root, uint8 height). */
+  function encodePublicKey(key) {
+    return root.ethers.AbiCoder.defaultAbiCoder().encode(['bytes32', 'bytes32', 'uint8'], [key.seed, key.root, key.height]);
+  }
+
+  /** signature bytes for a PQExecutor Sig: abi.encode(leaf, r, bytes32[67] chain, bytes32[] path). */
+  function encodeSignature(sig) {
+    return root.ethers.AbiCoder.defaultAbiCoder().encode(
+      ['uint256', 'bytes32', 'bytes32[67]', 'bytes32[]'], [sig.leaf, sig.r, sig.chain, sig.path]
+    );
+  }
+
   root.HashSig = {
     W, LEN, MAX_HEIGHT, ABI,
     generate, publicKey, remaining, reserve, status, sign, syncWithChain, skip, verify, bundle,
-    packEcdsa, executeTypedData, cancelTypedData, cancelWalletTypedData,
+    packEcdsa, executeTypedData, cancelTypedData, cancelWalletTypedData, encodePublicKey, encodeSignature,
     executeDigest, cancelDigest, cancelWalletDigest,
     keccak256, toHex, fromHex,
     _internal: { walk, digits, messageHash, forgetIssued: () => issued.clear() }, // for tests

@@ -389,6 +389,7 @@ async function buildVector() {
     cancelDigest: cancel,
     cancelWalletDigest: cancelWallet,
     sig,
+    pq: { publicKey: HashSig.encodePublicKey(KEY), signature: HashSig.encodeSignature(sig) },
     extra,
   });
 }
