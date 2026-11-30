@@ -27,6 +27,13 @@ the module never shortens the window the wallet's timelock promises.
 Cancels are always immediate at threshold: `cancel` for this module's
 queue, `cancelWallet` for the wallet's own (the module takes the executor
 slot TimelockExecutor would otherwise hold, so it must provide that brake).
+HYBRID MODE (`ecdsaThreshold != 0`): every action also needs that many ECDSA
+signatures, from a signer set held HERE, over the same digest. An attacker
+must then break both schemes — elliptic curves AND this hash-based code —
+which guards the new code against implementation bugs while ECDSA is still
+sound. The set lives in the module, not the wallet, so the wallet can be
+locked down (owners = this module) and still demand both: requiring the
+wallet's own owners would leave them able to act alone through the wallet.
 Singleton — one deployment serves all multisigs, keyed by msg.sender.
 WARNING: Do NOT deploy at a vanity `0x1111` address (pre/post guard).
 
@@ -102,6 +109,20 @@ mapping(bytes32 root => mapping(uint256 word => uint256 bits)) internal _used
 ```
 
 
+### _ecdsaSigners
+
+```solidity
+mapping(address multisig => address[]) internal _ecdsaSigners
+```
+
+
+### isEcdsaSigner
+
+```solidity
+mapping(address multisig => mapping(address signer => bool)) public isEcdsaSigner
+```
+
+
 ## Functions
 ### constructor
 
@@ -112,24 +133,69 @@ constructor() payable;
 
 ### configure
 
-Replaces the caller's key set. Roots must be strictly ascending.
-The nonce is kept, and entries already queued are NOT cancelled — cancel
-them explicitly when rotating away from a compromised key.
+Replaces the caller's key set and, for hybrid mode, its ECDSA
+signer set (`ecdsaThreshold` 0 with no signers = hash-only). Roots and
+signers must be strictly ascending. The nonce is kept, and entries
+already queued are NOT cancelled — cancel them explicitly when rotating
+away from a compromised key.
 
 
 ```solidity
-function configure(Key[] calldata keys, uint16 threshold, uint32 delay) public;
+function configure(
+    Key[] calldata keys,
+    uint16 threshold,
+    uint32 delay,
+    address[] calldata ecdsaSigners,
+    uint16 ecdsaThreshold
+) public;
+```
+
+### _setKeys
+
+
+```solidity
+function _setKeys(Key[] calldata keys, uint16 threshold, uint32 delay) internal;
+```
+
+### _setEcdsa
+
+
+```solidity
+function _setEcdsa(address[] calldata signers, uint16 ecdsaThreshold) internal;
 ```
 
 ### execute
 
-Verifies `threshold` hash-based signatures over the module's own
+Verifies `threshold` hash-based signatures (and, in hybrid mode,
+`ecdsaThreshold` ECDSA signatures in `ecdsa`) over the module's own
 digest at the wallet's module nonce, then executes through the executor
-bypass — or queues for the module delay when one is set.
+bypass — or queues for the effective delay when there is one.
 
 
 ```solidity
-function execute(address multisig, address target, uint256 value, bytes calldata data, Sig[] calldata sigs) public;
+function execute(
+    address multisig,
+    address target,
+    uint256 value,
+    bytes calldata data,
+    Sig[] calldata sigs,
+    bytes calldata ecdsa
+) public;
+```
+
+### _useNonce
+
+
+```solidity
+function _useNonce(address multisig) internal returns (uint32 n);
+```
+
+### _dispatch
+
+
+```solidity
+function _dispatch(address multisig, address target, uint256 value, bytes calldata data, bytes32 hash, uint32 n)
+    internal;
 ```
 
 ### executeQueued
@@ -150,7 +216,7 @@ fails loudly instead of reading as a success.
 
 
 ```solidity
-function cancel(address multisig, bytes32 hash, Sig[] calldata sigs) public;
+function cancel(address multisig, bytes32 hash, Sig[] calldata sigs, bytes calldata ecdsa) public;
 ```
 
 ### cancelWallet
@@ -164,7 +230,7 @@ first. Calls nothing but `cancelQueued`.
 
 
 ```solidity
-function cancelWallet(address multisig, bytes32 txHash, Sig[] calldata sigs) public;
+function cancelWallet(address multisig, bytes32 txHash, Sig[] calldata sigs, bytes calldata ecdsa) public;
 ```
 
 ### DOMAIN_SEPARATOR
@@ -214,6 +280,13 @@ function getCancelWalletHash(address multisig, bytes32 txHash) public view retur
 function getKeys(address multisig) public view returns (Key[] memory);
 ```
 
+### getEcdsaSigners
+
+
+```solidity
+function getEcdsaSigners(address multisig) public view returns (address[] memory);
+```
+
 ### isLeafUsed
 
 Whether a leaf has been burned on chain. A false answer does NOT
@@ -222,6 +295,29 @@ make a leaf safe to sign with — see the contract note on state.
 
 ```solidity
 function isLeafUsed(bytes32 root, uint256 leaf) public view returns (bool);
+```
+
+### _authorize
+
+Every action needs the hash-based threshold and, in hybrid mode,
+the ECDSA threshold too — cancels included, so an attacker who breaks
+only one scheme cannot block honest actions either.
+
+
+```solidity
+function _authorize(address multisig, bytes32 hash, Sig[] calldata sigs, bytes calldata ecdsa) internal;
+```
+
+### _verifyEcdsa
+
+`threshold` 65-byte signatures (r, s, v), strictly ascending by
+signer. v = 0 marks the transaction sender as a signer, with the
+address in the first word — so a smart account can take part by
+submitting. Hash-only wallets must pass empty `ecdsa`.
+
+
+```solidity
+function _verifyEcdsa(address multisig, bytes32 hash, uint256 threshold, bytes calldata ecdsa) internal view;
 ```
 
 ### _verify
@@ -276,6 +372,12 @@ function _merkleRoot(bytes32 seed, uint256 index, bytes32 node, bytes32[] callda
 
 ```solidity
 event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 delay);
+```
+
+### HybridConfigured
+
+```solidity
+event HybridConfigured(address indexed multisig, uint256 signers, uint16 ecdsaThreshold);
 ```
 
 ### Executed
@@ -369,6 +471,7 @@ struct Config {
     uint16 threshold;
     uint32 delay;
     uint32 nonce;
+    uint16 ecdsaThreshold;
 }
 ```
 

@@ -169,11 +169,12 @@ conservative assumptions, and replace elliptic curves with hash-based
 cryptography.
 
 ```solidity
-configure(Key[] keys, uint16 threshold, uint32 delay)                       // called by the wallet
-execute(address multisig, address target, uint256 value, bytes data, Sig[] sigs)
+configure(Key[] keys, uint16 threshold, uint32 delay,
+          address[] ecdsaSigners, uint16 ecdsaThreshold)                    // called by the wallet
+execute(address multisig, address target, uint256 value, bytes data, Sig[] sigs, bytes ecdsa)
 executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce)  // anyone, once mature
-cancel(address multisig, bytes32 hash, Sig[] sigs)                          // module queue: threshold sigs, or the wallet
-cancelWallet(address multisig, bytes32 txHash, Sig[] sigs)                  // wallet's own queue: threshold sigs
+cancel(address multisig, bytes32 hash, Sig[] sigs, bytes ecdsa)             // module queue: threshold sigs, or the wallet
+cancelWallet(address multisig, bytes32 txHash, Sig[] sigs, bytes ecdsa)     // wallet's own queue: threshold sigs
 effectiveDelay(address multisig)                                            // max(module delay, wallet delay)
 ```
 
@@ -285,6 +286,41 @@ There is no fast path. `TimelockExecutor` lets a unanimous quorum skip the
 delay; this module does not. An emergency action waits like any other, and a
 dangerous one queued by others is stopped with `cancel`.
 
+### Hybrid mode
+
+With `ecdsaThreshold != 0`, every action also needs that many ECDSA signatures
+over the **same digest** as the hash-based signatures. That covers `execute`,
+`cancel` and `cancelWallet`. An attacker then has to break both schemes:
+
+- the elliptic curves, which is the quantum risk;
+- this hash-based code, which is new code and carries the risk of implementation
+  bugs.
+
+So hybrid is never weaker than either scheme alone. It is the recommended
+posture for as long as ECDSA is still sound.
+
+- **The ECDSA set lives in the module, not the wallet.** If the module just
+  required the wallet's own owners as well, they could still act alone through
+  `Multisig.execute`, and there would be no AND at all. A module-held set lets
+  the wallet be locked down (below) and still demand both.
+- **Signatures are 65 bytes each** (r, s, v), strictly ascending by signer.
+  `v = 0` marks the transaction sender, with its address in the first word, so a
+  smart account can take part by submitting. Ordinary wallets sign the typed
+  data with `eth_signTypedData_v4`. `HashSig.executeTypedData` (and the cancel
+  variants) give the structure, and `HashSig.packEcdsa` packs the results.
+- **Cancels need both too.** If either scheme alone could cancel, an attacker who
+  broke just that one could block honest actions indefinitely.
+- **Leaving hybrid mode is a `configure` through the module, so it needs both
+  kinds of signature.** Do it if ECDSA ever becomes a liability rather than a
+  safeguard. A hash-only wallet (`ecdsaThreshold = 0`) must pass empty `ecdsa`.
+
+The ECDSA set holds at most 32 signers. Hybrid adds about 5k gas per ECDSA
+signature.
+
+**Recommended transition posture:** lock the wallet down, and run the module in
+hybrid mode. The wallet's own ECDSA owners can then no longer act alone, and no
+single broken scheme moves funds (`test_hybrid_withLockdown`).
+
 ### Closing the ECDSA path
 
 Installing the module does not by itself make a wallet quantum-safe. The
@@ -335,6 +371,8 @@ elliptic curves. Here is how it measures up.
   this wallet's authorisation, but only after lockdown. Before lockdown, the
   module adds nothing against this threat. Ethereum's consensus signatures are
   out of scope; if they fail, no wallet design helps.
+- **Bugs in the new code itself:** hybrid mode means a flaw in the hash-based
+  path alone cannot move funds while ECDSA stands.
 - **Conservative assumptions:** keccak256 only, with 256-bit chains and
   domain-separated hashes. Two caveats:
   - The construction is custom, built on keccak for gas. It is not standard
@@ -395,7 +433,8 @@ These figures come from `test_gas_twoOfThree`: height 3, 2-of-3, cold storage.
 | | |
 |---|---|
 | Signature size | ~2.4 KB per signer (`67 + 3 + height` words) |
-| Module call, 2-of-3 | ~230–255k gas, plus ~39k calldata gas per signature |
+| Module call, 2-of-3 | ~230–270k gas, plus ~39k calldata gas per signature |
+| Hybrid, plus 2 ECDSA | ~10k gas more, plus ~2k calldata gas |
 | Verification | ~70–85k gas per signature (it varies with the message's digits), plus a 22k SSTORE for the first leaf burned in each 256-leaf bitmap word |
 | Key capacity | `2^height` signatures; `height` ≤ 32 |
 

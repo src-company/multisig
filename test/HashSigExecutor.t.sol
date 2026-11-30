@@ -189,7 +189,7 @@ contract HashSigExecutorTest is Test {
         uint256[] memory values = new uint256[](1);
         bytes[] memory datas = new bytes[](1);
         targets[0] = address(pq);
-        datas[0] = abi.encodeCall(HashSigExecutor.configure, (_keyList(), 2, pqDelay));
+        datas[0] = abi.encodeCall(HashSigExecutor.configure, (_keyList(), 2, pqDelay, new address[](0), uint16(0)));
         w = Multisig(
             payable(factory.createWithCalls(_owners(), walletDelay, 2, address(pq), nextSalt++, targets, values, datas))
         );
@@ -234,7 +234,7 @@ contract HashSigExecutorTest is Test {
         view
         returns (HashSigExecutor.Sig[] memory)
     {
-        (,, uint32 n) = pq.configs(address(w));
+        (,, uint32 n,) = pq.configs(address(w));
         return _sigs(pq.getExecuteHash(address(w), to, value, data, n), 0, la, 1, lb);
     }
 
@@ -257,7 +257,7 @@ contract HashSigExecutorTest is Test {
             assertEq(stored[i].seed, keys[i].seed);
             assertEq(stored[i].height, HEIGHT);
         }
-        (uint16 t, uint32 d, uint32 n) = pq.configs(address(w));
+        (uint16 t, uint32 d, uint32 n,) = pq.configs(address(w));
         assertEq(t, 2);
         assertEq(d, 0);
         assertEq(n, 0);
@@ -268,9 +268,9 @@ contract HashSigExecutorTest is Test {
     function test_execute_transfersEth() public {
         Multisig w = _deploy(0);
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1 ether, "", 0, 0);
-        pq.execute(address(w), address(sink), 1 ether, "", s);
+        pq.execute(address(w), address(sink), 1 ether, "", s, "");
         assertEq(address(sink).balance, 1 ether);
-        (,, uint32 n) = pq.configs(address(w));
+        (,, uint32 n,) = pq.configs(address(w));
         assertEq(n, 1);
         assertTrue(pq.isLeafUsed(keys[0].root, 0));
         assertTrue(pq.isLeafUsed(keys[1].root, 0));
@@ -279,9 +279,9 @@ contract HashSigExecutorTest is Test {
 
     function test_execute_anySubsetOfSigners() public {
         Multisig w = _deploy(0);
-        (,, uint32 n) = pq.configs(address(w));
+        (,, uint32 n,) = pq.configs(address(w));
         bytes32 digest = pq.getExecuteHash(address(w), address(sink), 1, "", n);
-        pq.execute(address(w), address(sink), 1, "", _sigs(digest, 0, 3, 2, 5));
+        pq.execute(address(w), address(sink), 1, "", _sigs(digest, 0, 3, 2, 5), "");
         assertEq(address(sink).balance, 1);
     }
 
@@ -291,38 +291,38 @@ contract HashSigExecutorTest is Test {
         HashSigExecutor.Sig[] memory s = _sigs(digest, 0, 0, 1, 0);
         vm.expectEmit(address(pq));
         emit HashSigExecutor.Executed(address(w), digest, 0);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
     }
 
     function test_execute_lastLeaf() public {
         Multisig w = _deploy(0);
         uint256 last = (1 << HEIGHT) - 1;
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", last, last));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", last, last), "");
         assertEq(address(sink).balance, 1);
     }
 
     function test_execute_revertLeafReused() public {
         Multisig w = _deploy(0);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         // An honest new message signed with an already-burned leaf.
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 2, "", 1, 0);
         vm.expectRevert(HashSigExecutor.LeafUsed.selector);
-        pq.execute(address(w), address(sink), 2, "", s);
+        pq.execute(address(w), address(sink), 2, "", s, "");
     }
 
     function test_execute_revertReplay() public {
         Multisig w = _deploy(0);
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
         vm.expectRevert(HashSigExecutor.LeafUsed.selector);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
     }
 
     function test_execute_revertWrongMessage() public {
         Multisig w = _deploy(0);
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 2, "", s);
+        pq.execute(address(w), address(sink), 2, "", s, "");
     }
 
     function test_execute_revertOtherWallet() public {
@@ -330,7 +330,7 @@ contract HashSigExecutorTest is Test {
         Multisig w2 = _deploy(0);
         HashSigExecutor.Sig[] memory s = _execSigs(w1, address(sink), 1, "", 0, 0);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w2), address(sink), 1, "", s);
+        pq.execute(address(w2), address(sink), 1, "", s, "");
     }
 
     function test_execute_revertTamperedChain() public {
@@ -338,7 +338,7 @@ contract HashSigExecutorTest is Test {
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
         s[1].chain[17] = bytes32(uint256(s[1].chain[17]) ^ 1);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
     }
 
     /// @dev Hashing a chain forward raises its digit; the checksum must catch it.
@@ -354,7 +354,7 @@ contract HashSigExecutorTest is Test {
         while (d[i] == 15) ++i;
         s[0].chain[i] = HashSigSigner.walk(keys[0].seed, 0, i, d[i], d[i] + 1, s[0].chain[i]);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
     }
 
     function test_execute_revertTamperedPath() public {
@@ -362,7 +362,7 @@ contract HashSigExecutorTest is Test {
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
         s[0].path[2] = bytes32(0);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
     }
 
     function test_execute_revertWrongLeafIndex() public {
@@ -370,7 +370,7 @@ contract HashSigExecutorTest is Test {
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
         s[0].leaf = 1;
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
     }
 
     function test_execute_revertLeafOutOfRange() public {
@@ -378,7 +378,7 @@ contract HashSigExecutorTest is Test {
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
         s[0].leaf = 1 << HEIGHT;
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
     }
 
     function test_execute_revertWrongPathLength() public {
@@ -390,21 +390,21 @@ contract HashSigExecutorTest is Test {
         }
         s[0].path = longer;
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
     }
 
     function test_execute_revertDuplicateSigner() public {
         Multisig w = _deploy(0);
         bytes32 digest = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", _sigs(digest, 0, 0, 0, 1));
+        pq.execute(address(w), address(sink), 1, "", _sigs(digest, 0, 0, 0, 1), "");
     }
 
     function test_execute_revertDescendingSigners() public {
         Multisig w = _deploy(0);
         bytes32 digest = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", _sigs(digest, 1, 0, 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _sigs(digest, 1, 0, 0, 0), "");
     }
 
     function test_execute_revertKeyIndexOutOfRange() public {
@@ -412,7 +412,7 @@ contract HashSigExecutorTest is Test {
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
         s[1].key = 3;
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
     }
 
     function test_execute_revertTooFewSigs() public {
@@ -421,13 +421,13 @@ contract HashSigExecutorTest is Test {
         HashSigExecutor.Sig[] memory one = new HashSigExecutor.Sig[](1);
         one[0] = s[0];
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", one);
+        pq.execute(address(w), address(sink), 1, "", one, "");
     }
 
     function test_execute_revertUnconfigured() public {
         HashSigExecutor.Sig[] memory none;
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(0xBEEF), address(sink), 1, "", none);
+        pq.execute(address(0xBEEF), address(sink), 1, "", none, "");
     }
 
     /// @dev A rejected bundle leaves no trace: nothing is burned by a failure.
@@ -436,7 +436,7 @@ contract HashSigExecutorTest is Test {
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
         s[1].chain[0] = 0;
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
         assertFalse(pq.isLeafUsed(keys[0].root, 0));
         assertFalse(pq.isLeafUsed(keys[1].root, 0));
     }
@@ -446,7 +446,7 @@ contract HashSigExecutorTest is Test {
         bytes memory data = abi.encodeCall(Multisig.setThreshold, (0));
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(w), 0, data, 0, 0);
         vm.expectRevert(Multisig.InvalidConfig.selector);
-        pq.execute(address(w), address(w), 0, data, s);
+        pq.execute(address(w), address(w), 0, data, s, "");
     }
 
     function testFuzz_execute(uint96 value, bytes calldata data, uint8 la, uint8 lb) public {
@@ -455,7 +455,7 @@ contract HashSigExecutorTest is Test {
         la %= uint8(1 << HEIGHT);
         lb %= uint8(1 << HEIGHT);
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), amount, data, la, lb);
-        pq.execute(address(w), address(sink), amount, data, s);
+        pq.execute(address(w), address(sink), amount, data, s, "");
         assertEq(address(sink).balance, amount);
     }
 
@@ -465,7 +465,7 @@ contract HashSigExecutorTest is Test {
         Multisig w = _deploy(1 days);
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
         bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
         assertEq(address(sink).balance, 0);
         assertEq(pq.queued(address(w), hash), block.timestamp + 1 days);
 
@@ -481,7 +481,7 @@ contract HashSigExecutorTest is Test {
 
     function test_delay_revertExecuteQueuedTwice() public {
         Multisig w = _deploy(1 days);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         vm.warp(block.timestamp + 1 days);
         pq.executeQueued(address(w), address(sink), 1, "", 0);
         vm.expectRevert(abi.encodeWithSelector(HashSigExecutor.NotReady.selector, 0));
@@ -490,13 +490,13 @@ contract HashSigExecutorTest is Test {
 
     function test_cancel_withSigs() public {
         Multisig w = _deploy(1 days);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
 
         HashSigExecutor.Sig[] memory c = _sigs(pq.getCancelHash(address(w), hash), 0, 1, 2, 0);
         vm.expectEmit(address(pq));
         emit HashSigExecutor.Cancelled(address(w), hash);
-        pq.cancel(address(w), hash, c);
+        pq.cancel(address(w), hash, c, "");
         assertEq(pq.queued(address(w), hash), 0);
 
         vm.warp(block.timestamp + 1 days);
@@ -506,31 +506,31 @@ contract HashSigExecutorTest is Test {
 
     function test_cancel_byWalletItself() public {
         Multisig w = _deploy(1 days);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
         HashSigExecutor.Sig[] memory none;
         vm.prank(address(w));
-        pq.cancel(address(w), hash, none);
+        pq.cancel(address(w), hash, none, "");
         assertEq(pq.queued(address(w), hash), 0);
     }
 
     function test_cancel_revertWithoutSigs() public {
         Multisig w = _deploy(1 days);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
         HashSigExecutor.Sig[] memory none;
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.cancel(address(w), hash, none);
+        pq.cancel(address(w), hash, none, "");
     }
 
     /// @dev Execute signatures cannot be repurposed as a cancel, or vice versa.
     function test_cancel_revertExecuteDigest() public {
         Multisig w = _deploy(1 days);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
         HashSigExecutor.Sig[] memory s = _sigs(hash, 0, 1, 1, 1);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.cancel(address(w), hash, s);
+        pq.cancel(address(w), hash, s, "");
     }
 
     // ───────── Wallet-queue cancel ─────────
@@ -548,7 +548,7 @@ contract HashSigExecutorTest is Test {
 
         vm.expectEmit(address(pq));
         emit HashSigExecutor.WalletCancelled(address(w), drain);
-        pq.cancelWallet(address(w), drain, _sigs(pq.getCancelWalletHash(address(w), drain), 0, 0, 2, 0));
+        pq.cancelWallet(address(w), drain, _sigs(pq.getCancelWalletHash(address(w), drain), 0, 0, 2, 0), "");
         assertEq(w.queued(drain), 0);
 
         vm.warp(block.timestamp + 1 days);
@@ -562,7 +562,7 @@ contract HashSigExecutorTest is Test {
         bytes32 h = keccak256("nothing");
         HashSigExecutor.Sig[] memory s = _sigs(pq.getCancelWalletHash(address(w), h), 0, 0, 1, 0);
         vm.expectRevert(HashSigExecutor.NotQueued.selector);
-        pq.cancelWallet(address(w), h, s);
+        pq.cancelWallet(address(w), h, s, "");
     }
 
     function test_cancelWallet_revertBadSigs() public {
@@ -573,10 +573,10 @@ contract HashSigExecutorTest is Test {
         // Signatures over the module-queue cancel digest are not wallet-cancel signatures.
         HashSigExecutor.Sig[] memory s = _sigs(pq.getCancelHash(address(w), drain), 0, 0, 1, 0);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.cancelWallet(address(w), drain, s);
+        pq.cancelWallet(address(w), drain, s, "");
         HashSigExecutor.Sig[] memory none;
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
-        pq.cancelWallet(address(w), drain, none);
+        pq.cancelWallet(address(w), drain, none, "");
     }
 
     function test_cancel_revertNotQueued() public {
@@ -584,19 +584,19 @@ contract HashSigExecutorTest is Test {
         bytes32 h = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
         HashSigExecutor.Sig[] memory s = _sigs(pq.getCancelHash(address(w), h), 0, 0, 1, 0);
         vm.expectRevert(HashSigExecutor.NotQueued.selector);
-        pq.cancel(address(w), h, s);
+        pq.cancel(address(w), h, s, "");
     }
 
     /// @dev A cancel that arrives after execution fails loudly.
     function test_cancel_revertAfterExecuted() public {
         Multisig w = _deploy(1 days);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         bytes32 h = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
         vm.warp(block.timestamp + 1 days);
         pq.executeQueued(address(w), address(sink), 1, "", 0);
         HashSigExecutor.Sig[] memory s = _sigs(pq.getCancelHash(address(w), h), 1, 1, 2, 1);
         vm.expectRevert(HashSigExecutor.NotQueued.selector);
-        pq.cancel(address(w), h, s);
+        pq.cancel(address(w), h, s, "");
     }
 
     // ───────── Configure ─────────
@@ -604,27 +604,27 @@ contract HashSigExecutorTest is Test {
     function test_configure_revertThresholdZero() public {
         HashSigExecutor.Key[] memory k = _keyList();
         vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
-        pq.configure(k, 0, 0);
+        pq.configure(k, 0, 0, new address[](0), 0);
     }
 
     function test_configure_revertThresholdAboveKeys() public {
         HashSigExecutor.Key[] memory k = _keyList();
         vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
-        pq.configure(k, 4, 0);
+        pq.configure(k, 4, 0, new address[](0), 0);
     }
 
     function test_configure_revertUnsortedRoots() public {
         HashSigExecutor.Key[] memory k = _keyList();
         (k[0], k[1]) = (k[1], k[0]);
         vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
-        pq.configure(k, 2, 0);
+        pq.configure(k, 2, 0, new address[](0), 0);
     }
 
     function test_configure_revertDuplicateRoot() public {
         HashSigExecutor.Key[] memory k = _keyList();
         k[1] = k[0];
         vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
-        pq.configure(k, 2, 0);
+        pq.configure(k, 2, 0, new address[](0), 0);
     }
 
     function test_configure_keyCap() public {
@@ -633,11 +633,11 @@ contract HashSigExecutorTest is Test {
             k[i] = HashSigExecutor.Key(bytes32(0), bytes32(i + 1), 0);
         }
         vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
-        pq.configure(k, 1, 0);
+        pq.configure(k, 1, 0, new address[](0), 0);
         assembly ("memory-safe") {
             mstore(k, 32)
         }
-        pq.configure(k, 32, 0);
+        pq.configure(k, 32, 0, new address[](0), 0);
         assertEq(pq.getKeys(address(this)).length, 32);
     }
 
@@ -645,7 +645,7 @@ contract HashSigExecutorTest is Test {
         HashSigExecutor.Key[] memory k = _keyList();
         k[2].height = 33;
         vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
-        pq.configure(k, 2, 0);
+        pq.configure(k, 2, 0, new address[](0), 0);
     }
 
     /// @dev Key rotation goes through the module itself and keeps the nonce.
@@ -653,16 +653,16 @@ contract HashSigExecutorTest is Test {
         Multisig w = _deploy(0);
         HashSigExecutor.Key[] memory one = new HashSigExecutor.Key[](1);
         one[0] = keys[2];
-        bytes memory data = abi.encodeCall(HashSigExecutor.configure, (one, 1, 0));
-        pq.execute(address(w), address(pq), 0, data, _execSigs(w, address(pq), 0, data, 0, 0));
+        bytes memory data = abi.encodeCall(HashSigExecutor.configure, (one, 1, 0, new address[](0), uint16(0)));
+        pq.execute(address(w), address(pq), 0, data, _execSigs(w, address(pq), 0, data, 0, 0), "");
 
-        (uint16 t,, uint32 n) = pq.configs(address(w));
+        (uint16 t,, uint32 n,) = pq.configs(address(w));
         assertEq(t, 1);
         assertEq(n, 1);
 
         HashSigExecutor.Sig[] memory s = new HashSigExecutor.Sig[](1);
         s[0] = HashSigSigner.sign(signers[2], 0, 0, pq.getExecuteHash(address(w), address(sink), 1, "", 1));
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
         assertEq(address(sink).balance, 1);
     }
 
@@ -674,7 +674,7 @@ contract HashSigExecutorTest is Test {
     function test_lockdown_ecdsaPathClosed() public {
         Multisig w = _deploy(0);
         bytes memory data = _lockdown(w, new bytes32[](0));
-        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0));
+        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0), "");
 
         address[] memory now_ = w.getOwners();
         assertEq(now_.length, 1);
@@ -709,7 +709,7 @@ contract HashSigExecutorTest is Test {
         w.isValidSignature(msgHash, abi.encodePacked(r, s_, v));
 
         // Hash-based signatures still can.
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 1, 1));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 1, 1), "");
         assertEq(address(sink).balance, 1);
     }
 
@@ -740,7 +740,7 @@ contract HashSigExecutorTest is Test {
         assertGt(w.queued(pending), 0);
 
         bytes memory data = _lockdown(w, new bytes32[](0));
-        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0));
+        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0), "");
         vm.warp(block.timestamp + 1 days);
         pq.executeQueued(address(w), address(w), 0, data, 0);
         assertEq(w.getOwners()[0], address(pq));
@@ -757,7 +757,7 @@ contract HashSigExecutorTest is Test {
         pending[0] = w.getTransactionHash(address(sink), 5, "", n0);
 
         bytes memory data = _lockdown(w, pending);
-        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0));
+        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0), "");
         vm.warp(block.timestamp + 1 days);
         pq.executeQueued(address(w), address(w), 0, data, 0);
 
@@ -774,7 +774,7 @@ contract HashSigExecutorTest is Test {
         Multisig w = _deployWith(2 days, 0);
         assertEq(pq.effectiveDelay(address(w)), 2 days);
         bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         assertEq(address(sink).balance, 0);
         assertEq(pq.queued(address(w), hash), block.timestamp + 2 days);
 
@@ -790,7 +790,7 @@ contract HashSigExecutorTest is Test {
         Multisig w = _deployWith(1 days, 3 days);
         assertEq(pq.effectiveDelay(address(w)), 3 days);
         bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         assertEq(pq.queued(address(w), hash), block.timestamp + 3 days);
     }
 
@@ -799,7 +799,7 @@ contract HashSigExecutorTest is Test {
     function test_timelock_walletDelayChangeIsItselfTimelocked() public {
         Multisig w = _deployWith(1 days, 0);
         bytes memory data = abi.encodeCall(Multisig.setDelay, (5 days));
-        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0));
+        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0), "");
         assertEq(w.delay(), 1 days);
         vm.warp(block.timestamp + 1 days);
         pq.executeQueued(address(w), address(w), 0, data, 0);
@@ -810,10 +810,287 @@ contract HashSigExecutorTest is Test {
     /// @dev Cancel stays immediate whatever the delay.
     function test_timelock_cancelImmediateUnderWalletDelay() public {
         Multisig w = _deployWith(2 days, 0);
-        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0), "");
         bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
-        pq.cancel(address(w), hash, _sigs(pq.getCancelHash(address(w), hash), 1, 1, 2, 1));
+        pq.cancel(address(w), hash, _sigs(pq.getCancelHash(address(w), hash), 1, 1, 2, 1), "");
         assertEq(pq.queued(address(w), hash), 0);
+    }
+
+    // ───────── Hybrid mode ─────────
+
+    uint256 constant E1 = 0xE1;
+    uint256 constant E2 = 0xE2;
+    uint256 constant E3 = 0xE3;
+
+    function _ecdsaSet() internal pure returns (address[] memory a) {
+        a = new address[](3);
+        a[0] = vm.addr(E1);
+        a[1] = vm.addr(E2);
+        a[2] = vm.addr(E3);
+        for (uint256 i; i < 3; ++i) {
+            for (uint256 j = i + 1; j < 3; ++j) {
+                if (a[i] > a[j]) (a[i], a[j]) = (a[j], a[i]);
+            }
+        }
+    }
+
+    /// @dev 2-of-3 hash-based AND 2-of-3 ECDSA (signer set held in the module).
+    function _deployHybrid(uint32 walletDelay) internal returns (Multisig w) {
+        address[] memory targets = new address[](1);
+        uint256[] memory values = new uint256[](1);
+        bytes[] memory datas = new bytes[](1);
+        targets[0] = address(pq);
+        datas[0] = abi.encodeCall(HashSigExecutor.configure, (_keyList(), 2, 0, _ecdsaSet(), uint16(2)));
+        w = Multisig(
+            payable(factory.createWithCalls(_owners(), walletDelay, 2, address(pq), nextSalt++, targets, values, datas))
+        );
+        vm.deal(address(w), 10 ether);
+    }
+
+    /// @dev ECDSA signatures over `digest` from the given keys, sorted by signer.
+    function _ecdsaSigs(bytes32 digest, uint256 a, uint256 b) internal pure returns (bytes memory) {
+        (uint256 x, uint256 y) = vm.addr(a) < vm.addr(b) ? (a, b) : (b, a);
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(x, digest);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(y, digest);
+        return abi.encodePacked(r1, s1, v1, r2, s2, v2);
+    }
+
+    function _execDigest(Multisig w, address to, uint256 value, bytes memory data) internal view returns (bytes32) {
+        (,, uint32 n,) = pq.configs(address(w));
+        return pq.getExecuteHash(address(w), to, value, data, n);
+    }
+
+    function test_hybrid_configured() public {
+        Multisig w = _deployHybrid(0);
+        (,,, uint16 et) = pq.configs(address(w));
+        assertEq(et, 2);
+        assertEq(pq.getEcdsaSigners(address(w)).length, 3);
+        assertTrue(pq.isEcdsaSigner(address(w), vm.addr(E1)));
+        assertFalse(pq.isEcdsaSigner(address(w), owner1));
+    }
+
+    function test_hybrid_executeWithBoth() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        pq.execute(address(w), address(sink), 1, "", _sigs(d, 0, 0, 1, 0), _ecdsaSigs(d, E1, E3));
+        assertEq(address(sink).balance, 1);
+    }
+
+    /// @dev Hash-based signatures alone — a bug or break in the new code — are not enough.
+    function test_hybrid_revertHashOnly() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 0, 1, 0);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", s, "");
+        assertFalse(pq.isLeafUsed(keys[0].root, 0), "a refused bundle burns nothing");
+    }
+
+    /// @dev ECDSA alone — a quantum break — is not enough either.
+    function test_hybrid_revertEcdsaOnly() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory none;
+        bytes memory e = _ecdsaSigs(d, E1, E2);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", none, e);
+    }
+
+    function test_hybrid_revertTooFewEcdsa() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 0, 1, 0);
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(E1, d);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", s, abi.encodePacked(r, s_, v));
+    }
+
+    function test_hybrid_revertNonMemberEcdsa() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 0, 1, 0);
+        // The wallet's own owners are not the module's ECDSA set.
+        bytes memory e = _ecdsaSigs(d, pk1, E1);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", s, e);
+    }
+
+    function test_hybrid_revertUnsortedOrDuplicateEcdsa() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 0, 1, 0);
+        bytes memory e = _ecdsaSigs(d, E1, E2);
+        bytes memory swapped = bytes.concat(_slice(e, 65, 130), _slice(e, 0, 65));
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", s, swapped);
+        bytes memory dup = bytes.concat(_slice(e, 0, 65), _slice(e, 0, 65));
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", s, dup);
+    }
+
+    function _slice(bytes memory b, uint256 from, uint256 to) internal pure returns (bytes memory out) {
+        out = new bytes(to - from);
+        for (uint256 i; i < out.length; ++i) {
+            out[i] = b[from + i];
+        }
+    }
+
+    /// @dev ECDSA signatures over the wallet's own Execute digest do not count.
+    function test_hybrid_revertEcdsaOverWalletDigest() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 0, 1, 0);
+        bytes memory e = _ecdsaSigs(w.getTransactionHash(address(sink), 1, "", w.nonce()), E1, E2);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", s, e);
+    }
+
+    /// @dev v = 0: the transaction sender counts as one ECDSA signer.
+    function test_hybrid_senderCountsAsSigner() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 0, 1, 0);
+        address a = vm.addr(E1);
+        address b = vm.addr(E2);
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(E2, d);
+        bytes memory senderSlot = abi.encodePacked(bytes32(uint256(uint160(a))), bytes32(0), uint8(0));
+        bytes memory signed = abi.encodePacked(r, s_, v);
+        bytes memory e = a < b ? bytes.concat(senderSlot, signed) : bytes.concat(signed, senderSlot);
+        vm.prank(a);
+        pq.execute(address(w), address(sink), 1, "", s, e);
+        assertEq(address(sink).balance, 1);
+    }
+
+    function test_hybrid_senderSlotRequiresSender() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 0, 1, 0);
+        address a = vm.addr(E1);
+        address b = vm.addr(E2);
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(E2, d);
+        bytes memory senderSlot = abi.encodePacked(bytes32(uint256(uint160(a))), bytes32(0), uint8(0));
+        bytes memory signed = abi.encodePacked(r, s_, v);
+        bytes memory e = a < b ? bytes.concat(senderSlot, signed) : bytes.concat(signed, senderSlot);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", s, e);
+    }
+
+    function test_hybrid_hashOnlyWalletRefusesEcdsaBytes() public {
+        Multisig w = _deploy(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 0, 1, 0);
+        bytes memory e = _ecdsaSigs(d, E1, E2);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", s, e);
+    }
+
+    function test_hybrid_cancelsNeedBoth() public {
+        Multisig w = _deployHybrid(1 days);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        pq.execute(address(w), address(sink), 1, "", _sigs(d, 0, 0, 1, 0), _ecdsaSigs(d, E1, E2));
+
+        bytes32 c = pq.getCancelHash(address(w), d);
+        HashSigExecutor.Sig[] memory cs = _sigs(c, 0, 1, 1, 1);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.cancel(address(w), d, cs, "");
+        pq.cancel(address(w), d, cs, _ecdsaSigs(c, E2, E3));
+        assertEq(pq.queued(address(w), d), 0);
+
+        // Wallet queue: an ECDSA-owner drain needs both to cancel, too.
+        uint32 n0 = w.nonce();
+        w.execute(address(sink), 5, "", _ecdsa(w, address(sink), 5, ""));
+        bytes32 drain = w.getTransactionHash(address(sink), 5, "", n0);
+        bytes32 cw = pq.getCancelWalletHash(address(w), drain);
+        HashSigExecutor.Sig[] memory ws = _sigs(cw, 0, 2, 2, 0);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.cancelWallet(address(w), drain, ws, "");
+        pq.cancelWallet(address(w), drain, ws, _ecdsaSigs(cw, E1, E3));
+        assertEq(w.queued(drain), 0);
+    }
+
+    function test_hybrid_configureValidation() public {
+        HashSigExecutor.Key[] memory k = _keyList();
+        address[] memory e = _ecdsaSet();
+        vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
+        pq.configure(k, 2, 0, e, 4); // threshold above signers
+        vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
+        pq.configure(k, 2, 0, e, 0); // signers without a threshold
+        address[] memory unsorted = new address[](2);
+        (unsorted[0], unsorted[1]) = (e[1], e[0]);
+        vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
+        pq.configure(k, 2, 0, unsorted, 1);
+        address[] memory zero = new address[](1);
+        vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
+        pq.configure(k, 2, 0, zero, 1);
+        address[] memory many = new address[](33);
+        for (uint256 i; i < 33; ++i) {
+            many[i] = address(uint160(i + 1));
+        }
+        vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
+        pq.configure(k, 2, 0, many, 1);
+    }
+
+    /// @dev Reconfiguring replaces the ECDSA set: old signers stop counting,
+    /// and leaving hybrid mode is itself a hybrid-authorised action.
+    function test_hybrid_rotateSignerSetAndLeave() public {
+        Multisig w = _deployHybrid(0);
+        address[] memory one = new address[](1);
+        one[0] = vm.addr(0xE4);
+        bytes memory data = abi.encodeCall(HashSigExecutor.configure, (_keyList(), 2, 0, one, uint16(1)));
+        bytes32 d = _execDigest(w, address(pq), 0, data);
+        pq.execute(address(w), address(pq), 0, data, _sigs(d, 0, 0, 1, 0), _ecdsaSigs(d, E1, E2));
+        assertFalse(pq.isEcdsaSigner(address(w), vm.addr(E1)));
+        assertTrue(pq.isEcdsaSigner(address(w), one[0]));
+
+        bytes memory leave = abi.encodeCall(HashSigExecutor.configure, (_keyList(), 2, 0, new address[](0), uint16(0)));
+        d = _execDigest(w, address(pq), 0, leave);
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(0xE4, d);
+        pq.execute(address(w), address(pq), 0, leave, _sigs(d, 0, 1, 1, 1), abi.encodePacked(r, s_, v));
+        (,,, uint16 et) = pq.configs(address(w));
+        assertEq(et, 0);
+        assertFalse(pq.isEcdsaSigner(address(w), one[0]));
+
+        d = _execDigest(w, address(sink), 1, "");
+        pq.execute(address(w), address(sink), 1, "", _sigs(d, 0, 2, 1, 2), "");
+        assertEq(address(sink).balance, 1);
+    }
+
+    /// @dev The full transition posture: wallet locked down, module in hybrid
+    /// mode. The wallet's ECDSA owners cannot act alone, and neither scheme
+    /// alone can move funds.
+    function test_hybrid_withLockdown() public {
+        Multisig w = _deployHybrid(0);
+        bytes memory data = _lockdown(w, new bytes32[](0));
+        bytes32 d = _execDigest(w, address(w), 0, data);
+        pq.execute(address(w), address(w), 0, data, _sigs(d, 0, 0, 1, 0), _ecdsaSigs(d, E1, E2));
+        assertEq(w.getOwners()[0], address(pq));
+
+        bytes32 walletHash = w.getTransactionHash(address(sink), 1, "", w.nonce());
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(pk1, walletHash);
+        vm.expectRevert(Multisig.InvalidSig.selector);
+        w.execute(address(sink), 1, "", abi.encodePacked(r, s_, v));
+
+        d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 1, 1, 1);
+        bytes memory e = _ecdsaSigs(d, E1, E2);
+        HashSigExecutor.Sig[] memory none;
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", s, "");
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", none, e);
+        pq.execute(address(w), address(sink), 1, "", s, e);
+        assertEq(address(sink).balance, 1);
+    }
+
+    function test_gas_hybridTwoOfThree() public {
+        Multisig w = _deployHybrid(0);
+        bytes32 d = _execDigest(w, address(sink), 1, "");
+        HashSigExecutor.Sig[] memory s = _sigs(d, 0, 0, 1, 0);
+        bytes memory e = _ecdsaSigs(d, E1, E2);
+        uint256 g = gasleft();
+        pq.execute(address(w), address(sink), 1, "", s, e);
+        g -= gasleft();
+        emit log_named_uint("hybrid execute 2-of-3 + 2 ECDSA (excl. calldata)", g);
     }
 
     // ───────── Gas ─────────
@@ -822,7 +1099,7 @@ contract HashSigExecutorTest is Test {
         Multisig w = _deploy(0);
         HashSigExecutor.Sig[] memory s = _execSigs(w, address(sink), 1, "", 0, 0);
         uint256 g = gasleft();
-        pq.execute(address(w), address(sink), 1, "", s);
+        pq.execute(address(w), address(sink), 1, "", s, "");
         g -= gasleft();
         emit log_named_uint("execute 2-of-3, height 3 (excl. calldata)", g);
         emit log_named_uint("calldata bytes per signature", abi.encode(s[0]).length);

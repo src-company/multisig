@@ -101,7 +101,7 @@ contract HashSigVectorsTest is Test {
             vm.parseJsonBytes32(json, ".root"),
             uint8(vm.parseJsonUint(json, ".height"))
         );
-        harness.configure(keys, 1, 0);
+        harness.configure(keys, 1, 0, new address[](0), 0);
     }
 
     function test_vector_verifiesOnChain() public {
@@ -150,7 +150,7 @@ contract HashSigVectorsTest is Test {
 
             HashSigExecutor.Key[] memory keys = new HashSigExecutor.Key[](1);
             keys[0] = HashSigExecutor.Key(k.seed, root, k.height);
-            harness.configure(keys, 1, 0);
+            harness.configure(keys, 1, 0, new address[](0), 0);
             HashSigExecutor.Sig[] memory sigs = new HashSigExecutor.Sig[](1);
             sigs[0] = js;
             harness.verify(digest, sigs);

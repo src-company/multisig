@@ -315,18 +315,40 @@ test('skip advances and clamps at capacity', () => {
 
 test('ABI parses and encodes an execute call with a signature bundle', async () => {
   const iface = new ethers.Interface(HashSig.ABI);
-  for (const f of ['configure', 'execute', 'executeQueued', 'cancel', 'cancelWallet', 'effectiveDelay', 'getCancelWalletHash']) {
+  for (const f of ['configure', 'execute', 'executeQueued', 'cancel', 'cancelWallet', 'effectiveDelay', 'getCancelWalletHash', 'getEcdsaSigners']) {
     assert.ok(iface.getFunction(f), f);
   }
   const { sig } = await HashSig.sign(KEY, id('abi'), { keyIndex: 0, persist: noop });
   const data = iface.encodeFunctionData('execute', [
-    '0x000000000000000000000000000000000000bEEF', '0x000000000000000000000000000000000000dEaD', 1n, '0x', [sig],
+    '0x000000000000000000000000000000000000bEEF', '0x000000000000000000000000000000000000dEaD', 1n, '0x', [sig], '0x',
   ]);
   assert.match(data, /^0x[0-9a-f]+$/);
   // selector + 5 head words + array + one tuple (4 head words + 67 chain + path)
   assert.ok((data.length - 2) / 2 > 32 * (67 + 3 + 4));
-  const cfg = iface.encodeFunctionData('configure', [[HashSig.publicKey(KEY)], 1, 0]);
+  const cfg = iface.encodeFunctionData('configure', [[HashSig.publicKey(KEY)], 1, 0, [], 0]);
   assert.match(cfg, /^0x/);
+});
+
+test('packEcdsa sorts by signer, supports the sender slot and refuses duplicates', () => {
+  const lo = '0x00000000000000000000000000000000000000a1';
+  const hi = '0x00000000000000000000000000000000000000b2';
+  const sig = '0x' + '11'.repeat(64) + '1b';
+  const packed = HashSig.packEcdsa([{ signer: hi, signature: sig }, { signer: lo, sender: true }]);
+  assert.strictEqual(packed.length, 2 + 2 * 130);
+  assert.strictEqual(packed.slice(2, 66), '0'.repeat(62) + 'a1');
+  assert.strictEqual(packed.slice(130, 132), '00', 'sender slot has v = 0');
+  assert.strictEqual(packed.slice(132), sig.slice(2));
+  assert.throws(() => HashSig.packEcdsa([{ signer: lo, signature: sig }, { signer: lo, signature: sig }]), /one signer/);
+  assert.throws(() => HashSig.packEcdsa([{ signer: lo, signature: '0x' + '11'.repeat(64) + '00' }]), /reserved/);
+  assert.throws(() => HashSig.packEcdsa([{ signer: lo, signature: '0x1234' }]), /65 bytes/);
+});
+
+test('typed data hashes to the digest both halves sign', () => {
+  const p = { chainId: 1, module: '0x0000000000000000000000000000000000c0ffee', multisig: '0x000000000000000000000000000000000000beef',
+    target: '0x000000000000000000000000000000000000dead', value: 1, data: '0x', nonce: 0 };
+  const t = HashSig.executeTypedData(p);
+  assert.strictEqual(t.primaryType, 'HashSigExecute');
+  assert.strictEqual(ethers.TypedDataEncoder.hash(t.domain, t.types, t.message), HashSig.executeDigest(p));
 });
 
 // ── cross-implementation vector ────────────────────────────────────────

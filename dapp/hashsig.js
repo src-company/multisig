@@ -498,20 +498,23 @@
   const SIG_TUPLE = 'tuple(uint256 key, uint256 leaf, bytes32 r, bytes32[67] chain, bytes32[] path)';
 
   const ABI = [
-    'function configure(' + KEY_TUPLE + '[] keys, uint16 threshold, uint32 delay)',
-    'function execute(address multisig, address target, uint256 value, bytes data, ' + SIG_TUPLE + '[] sigs)',
+    'function configure(' + KEY_TUPLE + '[] keys, uint16 threshold, uint32 delay, address[] ecdsaSigners, uint16 ecdsaThreshold)',
+    'function execute(address multisig, address target, uint256 value, bytes data, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
     'function executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce)',
-    'function cancel(address multisig, bytes32 hash, ' + SIG_TUPLE + '[] sigs)',
-    'function cancelWallet(address multisig, bytes32 txHash, ' + SIG_TUPLE + '[] sigs)',
+    'function cancel(address multisig, bytes32 hash, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function cancelWallet(address multisig, bytes32 txHash, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
     'function effectiveDelay(address multisig) view returns (uint256)',
-    'function configs(address multisig) view returns (uint16 threshold, uint32 delay, uint32 nonce)',
+    'function configs(address multisig) view returns (uint16 threshold, uint32 delay, uint32 nonce, uint16 ecdsaThreshold)',
     'function getKeys(address multisig) view returns (' + KEY_TUPLE + '[])',
+    'function getEcdsaSigners(address multisig) view returns (address[])',
+    'function isEcdsaSigner(address multisig, address signer) view returns (bool)',
     'function queued(address multisig, bytes32 hash) view returns (uint256)',
     'function isLeafUsed(bytes32 root, uint256 leaf) view returns (bool)',
     'function getExecuteHash(address multisig, address target, uint256 value, bytes data, uint32 nonce) view returns (bytes32)',
     'function getCancelHash(address multisig, bytes32 hash) view returns (bytes32)',
     'function getCancelWalletHash(address multisig, bytes32 txHash) view returns (bytes32)',
     'event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 delay)',
+    'event HybridConfigured(address indexed multisig, uint256 signers, uint16 ecdsaThreshold)',
     'event Executed(address indexed multisig, bytes32 indexed hash, uint32 nonce)',
     'event Queued(address indexed multisig, bytes32 indexed hash, uint256 eta)',
     'event Cancelled(address indexed multisig, bytes32 indexed hash)',
@@ -525,43 +528,94 @@
     return out;
   }
 
+  /**
+   * Packs hybrid-mode ECDSA signatures as the contract reads them: 65 bytes
+   * each (r, s, v), strictly ascending by signer address. Each entry is
+   * { signer, signature } with a 65-byte hex signature from eth_signTypedData_v4
+   * over the same typed data the hash-based signers sign; or { signer, sender:
+   * true } for the account that will submit the transaction itself.
+   */
+  function packEcdsa(entries) {
+    const sorted = entries.slice().sort((a, b) => (BigInt(a.signer) < BigInt(b.signer) ? -1 : 1));
+    let out = '0x';
+    for (let i = 0; i < sorted.length; i++) {
+      const e = sorted[i];
+      if (i > 0 && BigInt(e.signer) === BigInt(sorted[i - 1].signer)) throw new Error('HashSig: two ECDSA signatures from one signer');
+      if (e.sender) {
+        out += e.signer.slice(2).toLowerCase().padStart(64, '0') + '00'.repeat(32) + '00';
+      } else {
+        const b = fromHex(e.signature, 65);
+        if (b[64] === 0) throw new Error('HashSig: v = 0 is reserved for the sender slot');
+        out += e.signature.slice(2).toLowerCase();
+      }
+    }
+    return out;
+  }
+
   function domain(chainId, module) {
     return { name: 'HashSigExecutor', version: '1', chainId, verifyingContract: module };
   }
 
-  /** EIP-712 digest HashSigExecutor.getExecuteHash computes. Needs ethers. */
-  function executeDigest(p) {
-    return root.ethers.TypedDataEncoder.hash(
-      domain(p.chainId, p.module),
-      { HashSigExecute: [
+  // Typed data for each action: one structure, signed by the hash-based keys
+  // (over its digest) and, in hybrid mode, by ordinary wallets through
+  // eth_signTypedData_v4 — so both halves provably sign the same thing.
+
+  /** { domain, types, primaryType, message } for HashSigExecutor.execute. */
+  function executeTypedData(p) {
+    return {
+      domain: domain(p.chainId, p.module),
+      types: { HashSigExecute: [
         { name: 'multisig', type: 'address' }, { name: 'target', type: 'address' },
         { name: 'value', type: 'uint256' }, { name: 'data', type: 'bytes' }, { name: 'nonce', type: 'uint32' },
       ] },
-      { multisig: p.multisig, target: p.target, value: p.value, data: p.data, nonce: p.nonce }
-    );
+      primaryType: 'HashSigExecute',
+      message: { multisig: p.multisig, target: p.target, value: p.value, data: p.data, nonce: p.nonce },
+    };
+  }
+
+  /** Typed data for HashSigExecutor.cancel (this module's queue). */
+  function cancelTypedData(p) {
+    return {
+      domain: domain(p.chainId, p.module),
+      types: { HashSigCancel: [{ name: 'multisig', type: 'address' }, { name: 'hash', type: 'bytes32' }] },
+      primaryType: 'HashSigCancel',
+      message: { multisig: p.multisig, hash: p.hash },
+    };
+  }
+
+  /** Typed data for HashSigExecutor.cancelWallet (the wallet's own queue). */
+  function cancelWalletTypedData(p) {
+    return {
+      domain: domain(p.chainId, p.module),
+      types: { HashSigCancelWallet: [{ name: 'multisig', type: 'address' }, { name: 'txHash', type: 'bytes32' }] },
+      primaryType: 'HashSigCancelWallet',
+      message: { multisig: p.multisig, txHash: p.txHash },
+    };
+  }
+
+  function hashTyped(t) {
+    return root.ethers.TypedDataEncoder.hash(t.domain, t.types, t.message);
+  }
+
+  /** EIP-712 digest HashSigExecutor.getExecuteHash computes. Needs ethers. */
+  function executeDigest(p) {
+    return hashTyped(executeTypedData(p));
   }
 
   /** EIP-712 digest HashSigExecutor.getCancelHash computes. Needs ethers. */
   function cancelDigest(p) {
-    return root.ethers.TypedDataEncoder.hash(
-      domain(p.chainId, p.module),
-      { HashSigCancel: [{ name: 'multisig', type: 'address' }, { name: 'hash', type: 'bytes32' }] },
-      { multisig: p.multisig, hash: p.hash }
-    );
+    return hashTyped(cancelTypedData(p));
   }
 
   /** EIP-712 digest HashSigExecutor.getCancelWalletHash computes. Needs ethers. */
   function cancelWalletDigest(p) {
-    return root.ethers.TypedDataEncoder.hash(
-      domain(p.chainId, p.module),
-      { HashSigCancelWallet: [{ name: 'multisig', type: 'address' }, { name: 'txHash', type: 'bytes32' }] },
-      { multisig: p.multisig, txHash: p.txHash }
-    );
+    return hashTyped(cancelWalletTypedData(p));
   }
 
   root.HashSig = {
     W, LEN, MAX_HEIGHT, ABI,
     generate, publicKey, remaining, reserve, status, sign, syncWithChain, skip, verify, bundle,
+    packEcdsa, executeTypedData, cancelTypedData, cancelWalletTypedData,
     executeDigest, cancelDigest, cancelWalletDigest,
     keccak256, toHex, fromHex,
     _internal: { walk, digits, messageHash, forgetIssued: () => issued.clear() }, // for tests

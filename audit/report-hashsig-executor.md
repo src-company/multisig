@@ -193,6 +193,20 @@ is returned.
 
 ---
 
+## Added after the internal review: hybrid mode
+
+Hybrid mode (`ecdsaThreshold != 0`) was added after the review above, so it has
+not had an independent pass.
+
+- **What it does:** every action (execute and both cancels) also needs a
+  threshold of ECDSA signatures over the same EIP-712 digest. They come from a
+  signer set held in the module, so the wallet can be locked down and still
+  require both.
+- **Tests:** `test_hybrid_*`. They cover both halves required, each half alone
+  refused, non-member, unsorted, duplicate and wrong-digest ECDSA signatures,
+  the `v = 0` sender slot, configuration validation, rotating and leaving the
+  ECDSA set, and hybrid combined with lockdown.
+
 ## Suggested focus for external review
 
 1. **The assembly verifier** (`_wotsLeaf`, `_merkleRoot`) against the spec in the
@@ -203,4 +217,7 @@ is returned.
 3. **Composition with the timelocked wallet:** `effectiveDelay`, both cancel
    paths, the lockdown procedure in the docs, and anything that could leave a
    locked-down wallet unrecoverable.
-4. **The browser signer's state handling,** and its hand-written keccak256.
+4. **Hybrid mode** (`_verifyEcdsa`, `_setEcdsa`). It is new since the internal
+   review. Check signer-set replacement, the sender slot, and that no action can
+   pass with only one scheme.
+5. **The browser signer's state handling,** and its hand-written keccak256.
