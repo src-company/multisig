@@ -61,6 +61,83 @@ service is admission control, not the boundary.
 `20261130`), then deploy this service, then the dapp. The dapp's schema check
 is a minimum, so applying the database first is safe.
 
+## Post-quantum proposals
+
+Owners of a wallet whose executor is `PQExecutor` coordinate its actions here:
+one row per proposal (`pq_proposals`), identified by the module's own EIP-712
+digest, and the signatures collected on it (`pq_signatures`) until a bundle
+can be submitted. Both tables are readable by anyone, including signature
+bytes: the module re-verifies every signature at submission, so the rows are
+coordination, never proof. Read them together with
+`pq_proposals?select=*,pq_signatures(*)`.
+
+`POST /pq-proposal` takes
+
+```
+{ wallet_id, kind, nonce?, epoch, deadline?, target?, value?, call_data?, hashes?, description?,
+  signature: { kind: 'pq', key_index, signature } | { kind: 'ecdsa', signature } }
+```
+
+and answers `200 {"id": "<uuid>"}`. `POST /pq-signature` takes
+`{ proposal_id, signature }` with the same signature shape and answers
+`200 {"count": n}`, the proposal's signature count.
+
+| kind | fields | typed data (dapp/pqexecutor.js) |
+| --- | --- | --- |
+| `execute` | nonce, epoch, deadline, target, value (decimal string), call_data | `PQExecute` |
+| `lock` | nonce, epoch | `PQLockWallet` |
+| `cancel` | hashes (1–64), epoch | `PQCancel` |
+| `cancelWallet` | hashes (1–64), epoch | `PQCancelWallet` |
+
+**What is checked**, for both routes. For `/pq-signature` every proposal field
+comes from the stored row and none from the request.
+
+1. Every field's shape for its kind. A field belonging to another kind must be
+   absent (or null); a missing one is refused. Other keys, such as a digest,
+   a signer or a function name, are never read.
+2. The wallet record (chain, address) from the database.
+3. At one block: the wallet's `executor()` must be the chain's configured
+   PQExecutor (`PQ_EXECUTORS`, a JSON map from chain id to address; default
+   `{"11155111":"0x00000000b6283E903Fb49E8734609676d494c2cE"}`). The module's
+   `configs(wallet)` and `getKeys(wallet)` are read from that configured
+   address, never from whatever the wallet names. The wallet must be
+   configured (threshold > 0); `epoch` must be its current epoch; for execute
+   and lock, `nonce` must be from the current nonce to 64 past it; for execute,
+   `deadline` must be in the future.
+4. The digest, rebuilt under `{name: 'PQExecutor', version: '1', chainId,
+   verifyingContract: executor}` exactly as `dapp/pqexecutor.js` builds it
+   (`test/pqproposals.test.js` checks all four against it).
+5. The signature. `pq`: `key_index` must name one of the wallet's keys, and
+   that key's verifier must return ok for `verify(publicKey, digest,
+   signature)` by `eth_call` at the same block (a revert is a refusal). The
+   stored signer is the key's id. `ecdsa`: v must be 27 or 28, the recovered
+   address must pass `isEcdsaSigner(wallet, address)` on the module. The
+   stored signer is the recovered address.
+6. Only then `put_pq_proposal` (the proposal if absent, idempotent on
+   `(wallet_id, digest)`, and its first signature, atomically) or
+   `put_pq_signature` (one signature; a re-sign by the same signer replaces),
+   with a `proposal_writer` token.
+
+Refusals are 400 for shape, 403 for an executor, key or signer that does not
+check out, and 409 for a stale epoch, a nonce outside the window, a past
+deadline or a stored row that does not rebuild its digest.
+
+These two routes accept bodies up to 128 KiB (an execute may carry a full
+32 KiB calldata beside a 16 KiB signature; an SLH-DSA signature is 7,856
+bytes); every other route keeps the 72 KiB limit. They are also limited to 30
+requests a minute per caller, since an SLH-DSA verification is a million-gas
+`eth_call` made before anything proves who is asking. The SQL rate-gates each
+wallet's proposals and each proposal's signatures, caps a wallet at 2,000 PQ
+proposals and a proposal at 128 signatures.
+
+Like ownership, a verified signature can go stale: a key rotation bumps the
+epoch, and a nonce is consumed by execution. Clients still check epoch, nonce
+and the key set on chain before assembling a bundle.
+
+**Deploy order:** apply `schema.sql` and then `roles.sql` (schema version
+`20261201`), reload the PostgREST schema cache, then deploy this service
+(set `PQ_EXECUTORS` if the default is not right), then the dapp.
+
 ## Signed unsign
 
 `POST /action` takes `{ tx_id, action: "unsign", issued_at, signature }` and
@@ -122,7 +199,7 @@ closed. Rollbacks should keep the restricted grants in place. Re-enabling the
 old anonymous proposal endpoint restores the vulnerability.
 
 `GET /health` is a process liveness check, not a database or RPC readiness check.
-Requests are bounded to 72 KiB, 32 simultaneous requests per instance, and timed
+Requests are bounded to 72 KiB (128 KiB on `/pq-proposal` and `/pq-signature`), 32 simultaneous requests per instance, and timed
 backend calls. Existing SQL proposal rate and storage limits still apply.
 
 ## Verification and limits
