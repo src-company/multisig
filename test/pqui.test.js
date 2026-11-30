@@ -255,14 +255,22 @@ test('the deploy context needs a key for every owner and builds the hybrid confi
 test('the create option appears only on testnets and asks for keys when enabled', () => {
   vm.runInContext(`you = ${JSON.stringify(OWNERS[0])};`, sandbox);
   const form = (net, pq) => ({ net, pq, owners: [{ addr: OWNERS[0] }, { addr: OWNERS[1], pqKey: '' }] });
-  assert.strictEqual(sandbox.renderCreatePQ(form(0, true)), '');
-  let html = sandbox.renderCreatePQ(form(1, false));
+  // Off Sepolia: a pointer to it, never the form.
+  let html = sandbox.renderCreatePQ(form(0, true));
+  assert.match(html, /SEPOLIA ONLY/);
+  assert.match(html, /USE SEPOLIA/);
+  assert.doesNotMatch(html, /cf-pq-|CREATE MY POST-QUANTUM KEY/);
+  html = sandbox.renderCreatePQ(form(1, false));
   assert.match(html, /QUANTUM-SAFE/);
+  assert.match(html, /SEPOLIA ONLY/);
   assert.doesNotMatch(html, /cf-pq-/);
   html = sandbox.renderCreatePQ(form(1, true));
   assert.match(html, /CREATE MY POST-QUANTUM KEY/);
   assert.match(html, /id="cf-pq-1"/);
   assert.doesNotMatch(html, /id="cf-pq-0"/, 'your own row uses the key in this browser');
+  assert.match(html, /PASTE THEIR KEY/);
+  html = sandbox.renderCreatePQ({ net: 1, pq: true, owners: [{ addr: OWNERS[0] }, { addr: OWNERS[1], pqKey: '0x12' }] });
+  assert.match(html, /INVALID KEY/);
 });
 
 test('the gas estimate covers configure on a quantum-safe deploy', () => {
