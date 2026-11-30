@@ -23,6 +23,7 @@ Regenerate them with `docs/regen.sh`; see `docs/README.md`.
 | [`SpendingAllowance`](src/mods/SpendingAllowance.sol/contract.SpendingAllowance.md) | `src/mods/SpendingAllowance.sol` | Executor — periodic ETH allowance for one spender |
 | [`SocialRecovery`](src/mods/SocialRecovery.sol/contract.SocialRecovery.md) | `src/mods/SocialRecovery.sol` | Executor — guardian propose/finalize with its own delay |
 | [`DeadmanSwitch`](src/mods/DeadmanSwitch.sol/contract.DeadmanSwitch.md) | `src/mods/DeadmanSwitch.sol` | Post-guard + executor — beneficiary sweep after inactivity |
+| [`HashSigExecutor`](src/mods/HashSigExecutor.sol/contract.HashSigExecutor.md) | `src/mods/HashSigExecutor.sol` | Executor (experimental) — threshold of hash-based (WOTS/XMSS-style) signatures, own delay |
 
 ## Interfaces
 

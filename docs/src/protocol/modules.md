@@ -1,12 +1,12 @@
 # Modules
 
-`src/mods/` holds five module contracts. Each is a **singleton**: deployed once,
+`src/mods/` holds six module contracts. Each is a **singleton**: deployed once,
 serving every multisig, with all per-wallet state keyed by `msg.sender`. A wallet
 opts in by making itself the caller — through
 [`createWithCalls`](deployment.md#deploying-with-module-setup) at birth, or through
 `execute` afterwards — and by setting the module as its `executor`.
 
-Only `TimelockExecutor` has a canonical deployment; the other four are reference
+Only `TimelockExecutor` has a canonical deployment; the other five are reference
 implementations, meant to be read as patterns and deployed by whoever needs them.
 
 | Module              | Role                                       | Safe/Zodiac equivalent            |
@@ -16,6 +16,7 @@ implementations, meant to be read as patterns and deployed by whoever needs them
 | `SpendingAllowance` | Executor                                   | Safe AllowanceModule              |
 | `SocialRecovery`    | Executor                                   | Safe SocialRecoveryModule         |
 | `DeadmanSwitch`     | Post-guard + executor (vanity `0x1111` suffix) | Zodiac Dead Man's Switch      |
+| `HashSigExecutor`   | Executor (experimental)                    | —                                 |
 
 Every one of them holds the [executor's full authority](executor.md#the-bypass)
 while installed.
@@ -152,6 +153,124 @@ whose heartbeat will never be fed.
 
 `claim` sweeps the wallet's **entire ETH balance** to the beneficiary and reverts
 while the balance is zero. Tokens are not swept.
+
+## HashSigExecutor
+
+> **Experimental.** Not audited and not deployed. Read it as groundwork for
+> moving wallets off elliptic curves, not as a module to put funds behind yet.
+
+An executor that authorises execution with **hash-based signatures** in place of
+ECDSA. Its security rests only on keccak256, which Ethereum already depends on.
+It does not rest on the elliptic-curve discrete log, which a large quantum
+computer would break and which an unexpected mathematical advance could weaken.
+This follows the Ethereum Foundation's
+[PQAI direction](https://blog.ethereum.org/2026/11/23/pqai-0): prefer the most
+conservative assumptions, and replace elliptic curves with hash-based
+cryptography.
+
+```solidity
+configure(Key[] keys, uint16 threshold, uint32 delay)                       // called by the wallet
+execute(address multisig, address target, uint256 value, bytes data, Sig[] sigs)
+executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce)  // anyone, once mature
+cancel(address multisig, bytes32 hash, Sig[] sigs)                          // threshold sigs, or the wallet
+```
+
+### Scheme
+
+The scheme is XMSS-style. Each signer's public key is a `(seed, root, height)`
+triple. `root` is the root of a Merkle tree over `2^height` Winternitz one-time
+keys:
+
+- **WOTS, w = 16.** 64 message digits plus a 3-digit checksum make 67 hash
+  chains of 15 steps, each value 32 bytes.
+- **Tweakable keccak256.** Every hash takes the key's public `seed` and an
+  address word that encodes the hash's role, leaf, chain and step. This follows
+  the SPHINCS+ "simple" construction: an attacker working on many keys or leaves
+  at once gets no advantage.
+- **Randomised message hash.** `md = keccak256(abi.encode(r, seed, root, leaf, digest))`.
+  `r` is chosen per signature, so the scheme relies on keccak's second-preimage
+  resistance, not on its collision resistance.
+
+The exact hash layout is in the contract's header comment. The test suite
+includes a reference signer (`HashSigSigner` in `test/HashSigExecutor.t.sol`),
+written from that spec independently of the verifier's assembly.
+
+The digest is EIP-712, under the module's own domain (`HashSigExecutor`, version
+`1`). It covers the wallet, target, value, data hash and a **per-wallet module
+nonce**. It is not the wallet's `Execute` digest: these signatures cannot be
+replayed against `Multisig.execute`, and ECDSA bundles cannot be replayed here.
+Cancels sign a separate `HashSigCancel(multisig, hash)` digest.
+
+### Signers must keep state
+
+A one-time key that signs two different messages leaks enough of its secret for
+an attacker to forge a third. The module does two things about this:
+
+- It **burns every leaf it verifies**, in a bitmap keyed by `root`. A replayed
+  bundle, or an honest second message on a used leaf, reverts with `LeafUsed`.
+  The bitmap is shared by every wallet that registers the same key, and a failed
+  verification burns nothing.
+- `isLeafUsed(root, leaf)` exposes the bitmap, so a signer can recover a lost
+  counter from the chain.
+
+The module **cannot see signatures that never reached the chain**. If one owner
+signs a proposal that another proposal beats to the nonce, that signature is
+public but its leaf is unburned. Signing anything else with the same leaf would
+then hand out two signatures for it. The signer's rule is therefore:
+
+> Persist the next leaf index **before** releasing a signature. Treat a leaf as
+> spent once any signature made with it has left the device, whatever
+> `isLeafUsed` says.
+
+### Delay and cancel
+
+An executor bypasses the wallet's own timelock. To avoid losing that protection,
+the module has a delay of its own. With `delay != 0`, `execute` queues and
+`executeQueued` runs the call once it matures; anyone may submit it. Set the
+module delay at least as long as the wallet's.
+
+`cancel` is immediate and works whatever the delay. It takes threshold
+signatures over the cancel digest, or a call from the wallet itself. `configure`
+keeps the nonce and does **not** clear the queue. When rotating away from a
+compromised key, cancel its queued entries explicitly.
+
+Key rotation goes through the module itself: `execute(multisig, module, 0,
+configure(...))`. So rotation is subject to the module delay.
+
+### Closing the ECDSA path
+
+Installing the module does not by itself make a wallet quantum-safe. The
+wallet's ECDSA owners can still sign `Multisig.execute`. To leave hash-based
+signatures as the only way in, rotate the owner set to a single address that has
+no private key, with threshold 1. The module's own address works. Do this in one
+`batch` through the module:
+
+```solidity
+addOwner(module); setThreshold(1); removeOwner(...); removeOwner(...)
+```
+
+Keep that owner set for as long as the module is the executor. Moving the
+executor away without restoring real owners in the same batch leaves the wallet
+with no working path. EIP-7702 accounts cannot be locked this way, because the
+EOA key behind them stays an ECDSA key.
+
+### Costs
+
+These figures come from `test_gas_twoOfThree`: height 3, 2-of-3, cold storage.
+
+| | |
+|---|---|
+| Signature size | ~2.4 KB per signer (`67 + 3 + height` words) |
+| Module call, 2-of-3 | ~232k gas, plus ~39k calldata gas per signature |
+| Verification | ~75k gas per signature, plus a 22k SSTORE for the first leaf burned in each 256-leaf bitmap word |
+| Key capacity | `2^height` signatures; `height` ≤ 32 |
+
+ECDSA is far cheaper. Expect this route to cost about 4–5× what an ECDSA
+`execute` does, which is the price of not depending on elliptic curves.
+
+The module occupies the single executor slot, so it cannot run alongside
+`TimelockExecutor` without a router. Do **not** deploy it at a vanity `0x1111`
+address.
 
 ## Reference
 
