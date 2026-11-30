@@ -239,6 +239,219 @@ async function verifyPQKey(input, { getWallet, readOwner }, now = Date.now()) {
   } };
 }
 
+// ── Post-quantum (PQExecutor) proposals ──────────────────────────────────
+//
+// The coordination rows for PQExecutor actions: a proposal and the signatures
+// collected on it, until enough exist to submit. Each digest is the module's
+// own EIP-712 digest (domain PQExecutor/1 at the executor), rebuilt here from
+// the exact fields stored, so a row can only ever carry signatures over what
+// it says. Every signature is checked against the chain before admission:
+// a post-quantum one by the key's own verifier contract, an ECDSA one against
+// the module's hybrid signer set. Like every other write here this is
+// admission control; the module re-verifies everything at submission.
+//
+// The four typed-data shapes are dapp/pqexecutor.js's, field for field, and
+// test/pqproposals.test.js holds the two to the same digests.
+const PQ_EXECUTE_TYPES = { PQExecute: [
+  { name: 'multisig', type: 'address' }, { name: 'target', type: 'address' },
+  { name: 'value', type: 'uint256' }, { name: 'data', type: 'bytes' }, { name: 'nonce', type: 'uint32' },
+  { name: 'epoch', type: 'uint32' }, { name: 'deadline', type: 'uint48' },
+] };
+const PQ_CANCEL_TYPES = { PQCancel: [
+  { name: 'multisig', type: 'address' }, { name: 'hashes', type: 'bytes32[]' }, { name: 'epoch', type: 'uint32' },
+] };
+const PQ_CANCEL_WALLET_TYPES = { PQCancelWallet: [
+  { name: 'multisig', type: 'address' }, { name: 'txHashes', type: 'bytes32[]' }, { name: 'epoch', type: 'uint32' },
+] };
+const PQ_LOCK_TYPES = { PQLockWallet: [
+  { name: 'multisig', type: 'address' }, { name: 'nonce', type: 'uint32' }, { name: 'epoch', type: 'uint32' },
+] };
+// The PQExecutor this service will admit proposals for, per chain. A wallet
+// whose executor() is anything else is refused, and nothing it says is used:
+// configs and keys are read from the configured address, never from whatever
+// the wallet names.
+const DEFAULT_PQ_EXECUTORS = { 11155111: '0x00000000b6283E903Fb49E8734609676d494c2cE' };
+// How far ahead of the module's nonce a proposal may sit. A queue of proposals
+// is legitimate; an unbounded one is free storage.
+const PQ_NONCE_WINDOW = 64;
+// The largest signature any verifier is expected to take (an SLH-DSA-128s
+// signature is 7,856 bytes); the column allows the same.
+const PQ_SIG_MAX_BYTES = 16384;
+// /pq-proposal can carry a full 32 KiB calldata (65,536 hex chars) and a
+// 16 KiB signature (32,770 hex chars) at once, which the general 72 KiB limit
+// does not admit. Only these two routes get the larger limit.
+const PQ_BODY_LIMIT = 128 * 1024;
+const PQ_ROUTES = ['/pq-proposal', '/pq-signature'];
+// Proposal-field names per kind, so a field belonging to another kind is refused.
+const PQ_KIND_FIELDS = {
+  execute: ['nonce', 'deadline', 'target', 'value', 'call_data'],
+  lock: ['nonce'],
+  cancel: ['hashes'],
+  cancelWallet: ['hashes'],
+};
+const PQ_ALL_FIELDS = ['nonce', 'deadline', 'target', 'value', 'call_data', 'hashes'];
+const pqIface = new ethers.Interface([
+  'function configs(address multisig) view returns (uint16 threshold, uint32 nonce, uint32 epoch, uint16 ecdsaThreshold)',
+  'function getKeys(address multisig) view returns (tuple(address verifier, bytes32 id, bytes publicKey)[])',
+  'function isEcdsaSigner(address multisig, address signer) view returns (bool)',
+  'function verify(bytes publicKey, bytes32 digest, bytes signature) view returns (bool ok, uint256 oneTime)',
+]);
+
+// The proposal fields for one kind, validated and normalised. Used on the
+// request (for /pq-proposal) and on the stored row (for /pq-signature), so the
+// two are held to one shape. Fields of another kind must be absent (or null).
+function pqFields(src) {
+  check(Object.hasOwn(PQ_KIND_FIELDS, String(src.kind)), 'Unsupported proposal kind');
+  const kind = src.kind;
+  const own = PQ_KIND_FIELDS[kind];
+  for (const f of PQ_ALL_FIELDS) {
+    if (!own.includes(f)) check(src[f] == null, `Unexpected field ${f} for ${kind}`);
+  }
+  const u32 = v => Number.isInteger(v) && v >= 0 && v <= 2147483647;
+  check(u32(src.epoch), 'Invalid epoch');
+  const out = { kind, epoch: src.epoch, nonce: null, deadline: null, target: null, value: null, call_data: null, hashes: null };
+  if (kind === 'execute' || kind === 'lock') {
+    check(u32(src.nonce), 'Invalid nonce');
+    out.nonce = src.nonce;
+  }
+  if (kind === 'execute') {
+    check(Number.isInteger(src.deadline) && src.deadline > 0 && src.deadline < 2 ** 48, 'Invalid deadline');
+    check(typeof src.target === 'string' && /^0x[0-9a-f]{40}$/i.test(src.target), 'Invalid target');
+    // A decimal string. A stored row's small value can come back from PostgREST
+    // as a JSON number (see parsePgJson), which is exact below 2^53.
+    const value = typeof src.value === 'number' && Number.isSafeInteger(src.value) && src.value >= 0 && src.fromStore
+      ? String(src.value) : src.value;
+    check(typeof value === 'string' && /^(0|[1-9][0-9]{0,77})$/.test(value), 'Value must be an integer string');
+    check(BigInt(value) < (1n << 256n), 'Value exceeds uint256');
+    check(typeof src.call_data === 'string' && /^0x([0-9a-f]{2})*$/i.test(src.call_data) && src.call_data.length <= 65536, 'Invalid calldata');
+    Object.assign(out, { deadline: src.deadline, target: src.target.toLowerCase(), value, call_data: src.call_data.toLowerCase() });
+  }
+  if (kind === 'cancel' || kind === 'cancelWallet') {
+    check(Array.isArray(src.hashes) && src.hashes.length >= 1 && src.hashes.length <= 64
+      && src.hashes.every(h => typeof h === 'string' && /^0x[0-9a-f]{64}$/i.test(h)), 'Invalid hashes');
+    out.hashes = src.hashes.map(h => h.toLowerCase());
+  }
+  return out;
+}
+
+// The module's digest for these fields, exactly as dapp/pqexecutor.js builds it.
+function pqDigest(f, chainId, executor, multisig) {
+  const domain = { name: 'PQExecutor', version: '1', chainId, verifyingContract: executor.toLowerCase() };
+  multisig = multisig.toLowerCase();
+  switch (f.kind) {
+    case 'execute': return ethers.TypedDataEncoder.hash(domain, PQ_EXECUTE_TYPES, {
+      multisig, target: f.target, value: f.value, data: f.call_data, nonce: f.nonce, epoch: f.epoch, deadline: f.deadline });
+    case 'cancel': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_TYPES, { multisig, hashes: f.hashes, epoch: f.epoch });
+    case 'cancelWallet': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_WALLET_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch });
+    case 'lock': return ethers.TypedDataEncoder.hash(domain, PQ_LOCK_TYPES, { multisig, nonce: f.nonce, epoch: f.epoch });
+  }
+  throw new RequestError(400, 'Unsupported proposal kind');
+}
+
+function pqSignatureShape(sig) {
+  check(sig && typeof sig === 'object' && !Array.isArray(sig), 'A signature is required');
+  if (sig.kind === 'pq') {
+    check(Number.isInteger(sig.key_index) && sig.key_index >= 0 && sig.key_index <= 255, 'Invalid key index');
+    check(typeof sig.signature === 'string' && /^0x([0-9a-f]{2})+$/i.test(sig.signature)
+      && sig.signature.length <= 2 + 2 * PQ_SIG_MAX_BYTES, 'Invalid post-quantum signature');
+    return { kind: 'pq', key_index: sig.key_index, signature: sig.signature.toLowerCase() };
+  }
+  if (sig.kind === 'ecdsa') {
+    check(typeof sig.signature === 'string' && /^0x[0-9a-f]{130}$/i.test(sig.signature), 'Invalid ECDSA signature');
+    check(/(1b|1c)$/i.test(sig.signature), 'Noncanonical signature');
+    return { kind: 'ecdsa', key_index: null, signature: sig.signature.toLowerCase() };
+  }
+  throw new RequestError(400, 'Unsupported signature kind');
+}
+
+// Everything a PQ proposal's admission reads from the chain, and the signature
+// check itself. Returns the digest and the signer reference to store: the
+// key's id for a post-quantum signature, the recovered address for ECDSA —
+// never a supplied one.
+async function admitPQ(f, sig, wallet, deps, now) {
+  const executors = deps.pqExecutors || DEFAULT_PQ_EXECUTORS;
+  const expected = executors[String(wallet.chain_id)];
+  if (typeof expected !== 'string' || !/^0x[0-9a-f]{40}$/i.test(expected)) {
+    throw new RequestError(403, 'Post-quantum proposals are not offered on this chain');
+  }
+  const executor = expected.toLowerCase();
+  const multisig = wallet.address.toLowerCase();
+  // One block: the wallet's executor, and the module's config and keys for it.
+  const state = await deps.readPQState(wallet.chain_id, multisig, executor);
+  if (String(state.executor || '').toLowerCase() !== executor) {
+    throw new RequestError(403, 'The wallet executor is not a configured PQExecutor');
+  }
+  if (!(state.threshold > 0)) throw new RequestError(409, 'PQExecutor is not configured for this wallet');
+  if (f.epoch !== state.epoch) throw new RequestError(409, 'The proposal epoch is not the wallet current epoch');
+  if (f.nonce !== null && (f.nonce < state.nonce || f.nonce > state.nonce + PQ_NONCE_WINDOW)) {
+    throw new RequestError(409, 'The proposal nonce is outside the wallet nonce window');
+  }
+  if (f.deadline !== null && f.deadline <= Math.floor(now / 1000)) {
+    throw new RequestError(409, 'The proposal deadline has passed');
+  }
+  const digest = pqDigest(f, wallet.chain_id, executor, multisig);
+  if (sig.kind === 'pq') {
+    const keys = Array.isArray(state.keys) ? state.keys : [];
+    if (sig.key_index >= keys.length) throw new RequestError(403, 'No such post-quantum key for this wallet');
+    const key = keys[sig.key_index];
+    check(key && /^0x[0-9a-f]{64}$/i.test(key.id || '') && /^0x[0-9a-f]{40}$/i.test(key.verifier || ''), 'Invalid key');
+    const ok = await deps.callVerifier(wallet.chain_id, key.verifier, key.publicKey, digest, sig.signature, state.block);
+    if (ok !== true) throw new RequestError(403, 'Signature does not verify under that key');
+    return { digest, signer: key.id.toLowerCase(), key_index: sig.key_index };
+  }
+  let recovered;
+  try { recovered = ethers.recoverAddress(digest, sig.signature); } catch (_) {}
+  check(recovered, 'Signature could not be recovered');
+  recovered = recovered.toLowerCase();
+  if (await deps.readIsEcdsaSigner(wallet.chain_id, executor, multisig, recovered, state.block) !== true) {
+    throw new RequestError(403, 'Signer is not in the wallet ECDSA signer set');
+  }
+  return { digest, signer: recovered, key_index: null };
+}
+
+// POST /pq-proposal. The proposal and its first signature, verified together.
+// Keys other than the documented ones (a digest, a signer, a function name)
+// are never read: the digest is rebuilt, the signer derived, the RPC fixed.
+async function verifyPQProposal(input, deps, now = Date.now()) {
+  check(input && typeof input === 'object' && !Array.isArray(input), 'Expected a proposal');
+  check(typeof input.wallet_id === 'string' && /^[0-9a-f-]{36}$/i.test(input.wallet_id), 'Invalid wallet id');
+  const f = pqFields({ ...input, fromStore: false });
+  check(input.description == null || (typeof input.description === 'string' && input.description.length <= 256), 'Description is too long');
+  const sig = pqSignatureShape(input.signature);
+
+  const wallet = await deps.getWallet(input.wallet_id);
+  check(wallet && Number.isInteger(wallet.chain_id) && /^0x[0-9a-f]{40}$/i.test(wallet.address || ''), 'Wallet does not match');
+  const { digest, signer, key_index } = await admitPQ(f, sig, wallet, deps, now);
+  return { fn: 'put_pq_proposal', args: {
+    p_wallet_id: input.wallet_id, p_chain_id: wallet.chain_id, p_kind: f.kind,
+    p_nonce: f.nonce, p_epoch: f.epoch, p_deadline: f.deadline, p_target: f.target,
+    p_value: f.value, p_call_data: f.call_data, p_hashes: f.hashes, p_digest: digest,
+    p_description: input.description ?? null,
+    p_sig_kind: sig.kind, p_signer: signer, p_key_index: key_index, p_signature: sig.signature,
+  } };
+}
+
+// POST /pq-signature. Every proposal field comes from the stored row; the
+// request contributes the proposal id and the signature, nothing else.
+async function verifyPQSignature(input, deps, now = Date.now()) {
+  check(input && typeof input === 'object' && !Array.isArray(input), 'Expected a signature');
+  check(typeof input.proposal_id === 'string' && /^[0-9a-f-]{36}$/i.test(input.proposal_id), 'Invalid proposal id');
+  const sig = pqSignatureShape(input.signature);
+
+  const p = await deps.getPQProposal(input.proposal_id);
+  check(p && Number.isInteger(p.chain_id) && /^0x[0-9a-f]{40}$/i.test(p.address || ''), 'Proposal not found');
+  let f;
+  try { f = pqFields({ ...p, fromStore: true }); } catch (_) { throw new RequestError(409, 'Stored proposal is malformed'); }
+  const { digest, signer, key_index } = await admitPQ(f, sig, { chain_id: p.chain_id, address: p.address }, deps, now);
+  // The stored digest is the row's identity. One its own fields do not rebuild
+  // is a row nobody verified, and lends no authority to a signature.
+  if (String(p.digest || '').toLowerCase() !== digest) throw new RequestError(409, 'Stored proposal does not match its digest');
+  return { fn: 'put_pq_signature', args: {
+    p_proposal_id: input.proposal_id, p_kind: sig.kind, p_signer: signer,
+    p_key_index: key_index, p_signature: sig.signature,
+  } };
+}
+
 // Retracting one's own signature from a live proposal. The signer is recovered,
 // never supplied, and the row deleted is the recovered signer's own — so this
 // cannot be used to strip a co-signer, which the RPC it replaces allowed.
@@ -541,7 +754,7 @@ function serviceToken(secret, role = 'proposal_writer') {
   return data + '.' + createHmac('sha256', secret).update(data).digest('base64url');
 }
 
-function dependencies({ postgrestUrl, jwtSecret, rpcUrls }, fetcher = fetch) {
+function dependencies({ postgrestUrl, jwtSecret, rpcUrls, pqExecutors = DEFAULT_PQ_EXECUTORS }, fetcher = fetch) {
   // Closure scope, not a property, and deliberately so: the verifiers destructure
   // these methods out of the object — `const { readVault } = deps` — which
   // detaches them from any `this`. A cache reached through `this` works when the
@@ -608,7 +821,95 @@ function dependencies({ postgrestUrl, jwtSecret, rpcUrls }, fetcher = fetch) {
     if (BigInt(actual) !== BigInt(chainId)) throw new RequestError(503, 'Configured RPC serves the wrong chain');
     chainOk.add(chainId);
   }
+  // A JSON-RPC caller for one configured chain. With `soft`, an error the node
+  // reports for the call itself (a revert) comes back as null rather than
+  // failing the request: for a verifier, a revert is a refusal, not an outage.
+  function rpcFor(chainId) {
+    const url = rpcUrls[chainId];
+    check(url, 'Unsupported chain');
+    return async (method, params, soft = false) => {
+      const result = await json(url, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) }, `rpc:${method}:chain${chainId}`);
+      if (soft && result.error && (result.error.code === 3 || /revert/i.test(String(result.error.message || '')))) return null;
+      if (result.error || result.result === undefined) {
+        console.error(`[rpc:${method}:chain${chainId}] node returned:`, JSON.stringify(result).slice(0, 300));
+        throw new RequestError(503, 'Chain verification failed');
+      }
+      return result.result;
+    };
+  }
   return {
+    pqExecutors,
+    // The wallet's executor, and PQExecutor's config and keys for the wallet,
+    // at one block. The config is read from `executor` — the configured module
+    // — never from the address the wallet names, so an arbitrary contract is
+    // never asked anything. The block is returned so the signature checks that
+    // follow can be asked at the same one.
+    async readPQState(chainId, wallet, executor) {
+      const rpc = rpcFor(chainId);
+      const [, block] = await Promise.all([ensureChain(chainId, rpc), rpc('eth_blockNumber', [])]);
+      const call = async (abi, to, name, args) => {
+        const raw = await rpc('eth_call', [{ to, data: abi.encodeFunctionData(name, args) }, block], true);
+        if (!raw || raw === '0x') return null;
+        try { return abi.decodeFunctionResult(name, raw); } catch (_) { return null; }
+      };
+      const [ex, cfg, keys] = await Promise.all([
+        call(iface, wallet, 'executor', []),
+        call(pqIface, executor, 'configs', [wallet]),
+        call(pqIface, executor, 'getKeys', [wallet]),
+      ]);
+      return {
+        block,
+        executor: ex ? String(ex[0]).toLowerCase() : ZERO,
+        threshold: cfg ? Number(cfg[0]) : 0, nonce: cfg ? Number(cfg[1]) : 0,
+        epoch: cfg ? Number(cfg[2]) : 0, ecdsaThreshold: cfg ? Number(cfg[3]) : 0,
+        keys: keys ? Array.from(keys[0]).map(k => ({
+          verifier: String(k[0]).toLowerCase(), id: String(k[1]).toLowerCase(), publicKey: String(k[2]).toLowerCase(),
+        })) : [],
+      };
+    },
+    // The key's own verifier, asked by eth_call. A revert or a malformed
+    // answer is a refusal.
+    async callVerifier(chainId, verifier, publicKey, digest, signature, block = 'latest') {
+      const rpc = rpcFor(chainId);
+      await ensureChain(chainId, rpc);
+      const raw = await rpc('eth_call', [{ to: verifier,
+        data: pqIface.encodeFunctionData('verify', [publicKey, digest, signature]) }, block], true);
+      if (!raw || raw === '0x') return false;
+      try { return pqIface.decodeFunctionResult('verify', raw)[0] === true; } catch (_) { return false; }
+    },
+    async readIsEcdsaSigner(chainId, executor, wallet, address, block = 'latest') {
+      const rpc = rpcFor(chainId);
+      await ensureChain(chainId, rpc);
+      const raw = await rpc('eth_call', [{ to: executor,
+        data: pqIface.encodeFunctionData('isEcdsaSigner', [wallet, address]) }, block]);
+      try { return pqIface.decodeFunctionResult('isEcdsaSigner', raw)[0] === true; } catch (_) { return false; }
+    },
+    // A stored PQ proposal with its wallet's chain and address, so a
+    // co-signature is checked against the row and never against the request.
+    async getPQProposal(id) {
+      const rows = await json(
+        `${postgrestUrl}/pq_proposals?select=kind,nonce,epoch,deadline,target,value,call_data,hashes,digest,wallets(chain_id,address)&id=eq.${encodeURIComponent(id)}&limit=1`,
+        undefined, 'getPQProposal');
+      const row = rows && rows[0];
+      if (!row || !row.wallets) return null;
+      return {
+        kind: row.kind, nonce: row.nonce, epoch: row.epoch, deadline: row.deadline, target: row.target,
+        value: row.value, call_data: row.call_data, hashes: row.hashes, digest: row.digest,
+        chain_id: row.wallets.chain_id, address: row.wallets.address,
+      };
+    },
+    // Both return a value: the proposal's id, and the signature count.
+    async savePQProposal({ fn, args }) {
+      return json(`${postgrestUrl}/rpc/${fn}`, { method: 'POST', headers: {
+        'Content-Type': 'application/json', Authorization: `Bearer ${serviceToken(jwtSecret, 'proposal_writer')}`,
+      }, body: JSON.stringify(args) }, 'savePQProposal');
+    },
+    async savePQSignature({ fn, args }) {
+      return json(`${postgrestUrl}/rpc/${fn}`, { method: 'POST', headers: {
+        'Content-Type': 'application/json', Authorization: `Bearer ${serviceToken(jwtSecret, 'proposal_writer')}`,
+      }, body: JSON.stringify(args) }, 'savePQSignature');
+    },
     async getWallet(id) {
       const rows = await json(`${postgrestUrl}/wallets?select=chain_id,address&id=eq.${encodeURIComponent(id)}&limit=1`, undefined, 'getWallet');
       return rows[0];
@@ -807,6 +1108,20 @@ const _btcCalls = new Map();
 // The host's edge sets this one itself. Failing that the rightmost forwarded entry, the
 // hop it wrote: the leftmost is whatever a caller sent.
 const callerOf = req => String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',').pop().trim();
+// The PQ routes ask a verifier contract to check a signature before anything
+// proves who is asking, and an SLH-DSA verification is a million-gas eth_call.
+// Counted per caller, like the Bitcoin routes, so the RPC budget is not one
+// caller's to spend.
+const PQ_PER_WINDOW = 30;
+const _pqCalls = new Map();
+function pqRateLimit(req) {
+  const ip = callerOf(req);
+  const now = Date.now();
+  if (_pqCalls.size > 10000) _pqCalls.clear();
+  const seen = _pqCalls.get(ip);
+  if (!seen || now - seen.at > BTC_WINDOW_MS) { _pqCalls.set(ip, { at: now, n: 1 }); return; }
+  if (++seen.n > PQ_PER_WINDOW) throw new RequestError(429, 'Too many requests');
+}
 function btcRateLimit(req) {
   const ip = callerOf(req);
   const now = Date.now();
@@ -970,7 +1285,7 @@ function createHandler(deps, allowedOrigins = []) {
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     }
     if (req.url === '/health' && req.method === 'GET') { res.writeHead(200); res.end('ok'); return; }
-    if (!['/proposals', '/metadata', '/pq-key', '/action', '/signature', '/reconcile', '/register', '/confirm', '/session', '/handle', '/btc-proposal', '/btc-vault', '/btc-vaults', '/btc-note-key', '/btc-tac-send'].includes(req.url)) { res.writeHead(404); res.end(); return; }
+    if (!['/proposals', '/metadata', '/pq-key', '/pq-proposal', '/pq-signature', '/action', '/signature', '/reconcile', '/register', '/confirm', '/session', '/handle', '/btc-proposal', '/btc-vault', '/btc-vaults', '/btc-note-key', '/btc-tac-send'].includes(req.url)) { res.writeHead(404); res.end(); return; }
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
     if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
     const caller = callerOf(req);
@@ -979,16 +1294,34 @@ function createHandler(deps, allowedOrigins = []) {
     open.set(caller, (open.get(caller) || 0) + 1);
     try {
       check(/^application\/json(?:;|$)/i.test(req.headers['content-type'] || ''), 'Expected application/json');
+      // A post-quantum signature is kilobytes, and a PQ execute can carry it
+      // beside a full calldata; only those two routes get the larger limit.
+      const limit = PQ_ROUTES.includes(req.url) ? PQ_BODY_LIMIT : BODY_LIMIT;
+      if (PQ_ROUTES.includes(req.url)) pqRateLimit(req);
       let size = 0;
       const chunks = [];
       for await (const chunk of req) {
         size += chunk.length;
-        if (size > BODY_LIMIT) throw new RequestError(413, 'Proposal is too large');
+        if (size > limit) throw new RequestError(413, 'Proposal is too large');
         chunks.push(chunk);
       }
       let input;
       try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
       catch (_) { throw new RequestError(400, 'Invalid JSON'); }
+      if (req.url === '/pq-proposal') {
+        const id = await deps.savePQProposal(await verifyPQProposal(input, deps));
+        if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id)) throw new RequestError(503, 'Proposal was not saved');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ id }));
+        return;
+      }
+      if (req.url === '/pq-signature') {
+        const count = await deps.savePQSignature(await verifyPQSignature(input, deps));
+        if (!Number.isInteger(count)) throw new RequestError(503, 'Signature was not saved');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ count }));
+        return;
+      }
       if (req.url === '/pq-key') {
         await deps.saveMetadata(await verifyPQKey(input, deps));
         res.writeHead(204);
@@ -1099,17 +1432,22 @@ function createHandler(deps, allowedOrigins = []) {
 }
 
 if (require.main === module) {
-  const { PGRST_URL, PGRST_JWT_SECRET, PROPOSAL_RPC_URLS, PROPOSAL_ORIGINS, PORT = '3000' } = process.env;
+  const { PGRST_URL, PGRST_JWT_SECRET, PROPOSAL_RPC_URLS, PROPOSAL_ORIGINS, PQ_EXECUTORS, PORT = '3000' } = process.env;
   if (!PGRST_URL || !PGRST_JWT_SECRET || PGRST_JWT_SECRET.length < 32 || !PROPOSAL_RPC_URLS || !PROPOSAL_ORIGINS)
     throw new Error('Configure PGRST_URL, PGRST_JWT_SECRET, PROPOSAL_RPC_URLS and PROPOSAL_ORIGINS');
   const rpcUrls = JSON.parse(PROPOSAL_RPC_URLS);
   for (const url of [PGRST_URL, ...Object.values(rpcUrls)]) {
     if (!/^https:\/\//.test(url)) throw new Error('Backend URLs must use HTTPS');
   }
-  const server = createServer(createHandler(dependencies({ postgrestUrl: PGRST_URL.replace(/\/$/, ''), jwtSecret: PGRST_JWT_SECRET, rpcUrls }), PROPOSAL_ORIGINS.split(',')));
+  const pqExecutors = PQ_EXECUTORS ? JSON.parse(PQ_EXECUTORS) : DEFAULT_PQ_EXECUTORS;
+  for (const a of Object.values(pqExecutors)) {
+    if (!/^0x[0-9a-fA-F]{40}$/.test(a)) throw new Error('PQ_EXECUTORS must map chain ids to addresses');
+  }
+  const server = createServer(createHandler(dependencies({ postgrestUrl: PGRST_URL.replace(/\/$/, ''), jwtSecret: PGRST_JWT_SECRET, rpcUrls, pqExecutors }), PROPOSAL_ORIGINS.split(',')));
   server.requestTimeout = 15000;
   server.headersTimeout = 10000;
   server.listen(Number(PORT), '0.0.0.0');
 }
 
-module.exports = { verifyPQKey, PQ_KEY_TYPES, saveTacSend, saveNoteKey, saveBitcoinVault, btcOwner, admitBitcoinProposal, verifyHandle, verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, ethers, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface };
+module.exports = { verifyPQKey, PQ_KEY_TYPES, verifyPQProposal, verifyPQSignature, pqDigest, pqIface,
+  PQ_EXECUTE_TYPES, PQ_CANCEL_TYPES, PQ_CANCEL_WALLET_TYPES, PQ_LOCK_TYPES, DEFAULT_PQ_EXECUTORS, PQ_BODY_LIMIT, BODY_LIMIT, saveTacSend, saveNoteKey, saveBitcoinVault, btcOwner, admitBitcoinProposal, verifyHandle, verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, ethers, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface };
