@@ -186,6 +186,78 @@ test('post-quantum is inert on a chain until its executor is configured', () => 
   assert.ok(PQExec.DEPLOYMENTS[11155111].verifiers.slhdsa);
 });
 
+// ── operating a locked wallet ────────────────────────────────────────────
+
+vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'slhdsa.min.js'), 'utf8'), sandbox);
+const NOBLE = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'slhdsa-noble-sha2-128s.json'), 'utf8'));
+const PLANS = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
+
+test('proposalDigest reproduces the contract-checked digests for every kind', () => {
+  const ctx = { chainId: 31337, executor: SCENARIO.executor, multisig: SCENARIO.wallet };
+  const exec = { kind: 'execute', epoch: 2, nonce: 3, deadline: 1900000000, target: A(0xdead), value: '1', call_data: '0x1234' };
+  assert.strictEqual(PQExec.proposalDigest(exec, ctx), PLANS.executeDigest);
+  const hashes = SCENARIO.pending.concat([PLANS.executeDigest]);
+  assert.strictEqual(PQExec.proposalDigest({ kind: 'cancel', epoch: 2, hashes }, ctx), PLANS.cancelDigest);
+  assert.strictEqual(PQExec.proposalDigest({ kind: 'cancelWallet', epoch: 2, hashes: SCENARIO.pending }, ctx), PLANS.cancelWalletDigest);
+  assert.strictEqual(PQExec.proposalDigest({ kind: 'lock', epoch: 2, nonce: 3 }, ctx), PLANS.lockDigest);
+  assert.throws(() => PQExec.proposalDigest({ kind: 'nope', epoch: 0 }, ctx), /unknown/);
+});
+
+test('only genuine signatures from on-chain keys and signers count', () => {
+  const digest = NOBLE.cases[0].digest;
+  const other = NOBLE.cases[1];
+  const keyId = '0x' + '11'.repeat(32);
+  const state = {
+    keys: [{ verifier: DEP.verifiers.slhdsa, id: keyId, publicKey: NOBLE.publicKey },
+           { verifier: DEP.verifiers.wots, id: '0x' + '22'.repeat(32), publicKey: NOBLE.publicKey }],
+    ecdsaSigners: [OWNERS[0]],
+  };
+  const ec = ecsign(digest, 1n);
+  const sigs = [
+    { kind: 'pq', key_index: 0, signer: keyId, signature: NOBLE.cases[0].signature },          // counts
+    { kind: 'pq', key_index: 0, signer: keyId, signature: NOBLE.cases[0].signature },          // duplicate
+    { kind: 'pq', key_index: 0, signer: keyId, signature: other.signature },                    // another digest
+    { kind: 'pq', key_index: 1, signer: state.keys[1].id, signature: NOBLE.cases[0].signature }, // not an SLH-DSA key
+    { kind: 'pq', key_index: 0, signer: '0x' + '99'.repeat(32), signature: NOBLE.cases[0].signature }, // wrong signer id
+    { kind: 'pq', key_index: 5, signer: keyId, signature: NOBLE.cases[0].signature },           // no such key
+    { kind: 'ecdsa', signer: OWNERS[0].toLowerCase(), signature: ec },                           // counts
+    { kind: 'ecdsa', signer: OWNERS[1].toLowerCase(), signature: ecsign(digest, 3n) },           // not in the set
+    { kind: 'ecdsa', signer: OWNERS[1].toLowerCase(), signature: ec },                           // claims the wrong signer
+    { kind: 'ecdsa', signer: OWNERS[0].toLowerCase(), signature: '0x1234' },                     // garbage
+  ];
+  const v = PQExec.verifiedSignatures(sigs, digest, state, DEP, { SlhDsa: sandbox.SlhDsa });
+  assert.deepStrictEqual(plain(v.pq.map((x) => x.keyIndex)), [0]);
+  assert.deepStrictEqual(plain(v.ecdsa.map((x) => x.signer)), [OWNERS[0].toLowerCase()]);
+});
+
+test('bundles pick by key index and signer order, and say what is missing', () => {
+  const ver = { pq: [{ keyIndex: 2, signature: '0x02' }, { keyIndex: 0, signature: '0x00' }, { keyIndex: 1, signature: '0x01' }],
+    ecdsa: [{ signer: OWNERS[1].toLowerCase(), signature: '0x' + '22'.repeat(64) + '1b' }, { signer: OWNERS[0].toLowerCase(), signature: '0x' + '11'.repeat(64) + '1c' }] };
+  const b = PQExec.bundleFrom(ver, { threshold: 2, ecdsaThreshold: 2 });
+  assert.strictEqual(b.ready, true);
+  assert.deepStrictEqual(plain(b.sigs.map((x) => x.key)), [0, 1]);
+  const lowFirst = BigInt(OWNERS[0]) < BigInt(OWNERS[1]) ? '11' : '22';
+  assert.strictEqual(b.ecdsa.slice(2, 4), lowFirst);
+  const short = PQExec.bundleFrom({ pq: ver.pq.slice(0, 1), ecdsa: [] }, { threshold: 2, ecdsaThreshold: 1 });
+  assert.deepStrictEqual([short.ready, short.needPQ, short.needECDSA], [false, 1, 1]);
+  assert.strictEqual(PQExec.bundleFrom({ pq: ver.pq, ecdsa: [] }, { threshold: 1, ecdsaThreshold: 0 }).ecdsa, '0x');
+});
+
+test('submit and release calldata decode back to the proposal', () => {
+  const iface = new ethers.Interface(PQExec.ABI);
+  const row = { kind: 'execute', epoch: 2, nonce: 3, deadline: 1900000000, target: A(0xdead), value: '5', call_data: '0x1234' };
+  const bundle = { sigs: [{ key: 0, signature: '0xaa' }], ecdsa: '0x' };
+  const d = iface.decodeFunctionData('execute', PQExec.submitData(row, SCENARIO.wallet, bundle));
+  assert.strictEqual(d[1].toLowerCase(), row.target);
+  assert.strictEqual(d[2], 5n);
+  assert.strictEqual(Number(d[4]), row.deadline);
+  const q = iface.decodeFunctionData('executeQueued', PQExec.executeQueuedData(row, SCENARIO.wallet));
+  assert.deepStrictEqual([Number(q[4]), Number(q[5]), Number(q[6])], [3, 2, 1900000000]);
+  const c = iface.decodeFunctionData('cancel', PQExec.submitData({ kind: 'cancel', epoch: 2, hashes: SCENARIO.pending }, SCENARIO.wallet, bundle));
+  assert.deepStrictEqual(plain(c[1]), SCENARIO.pending);
+  assert.ok(iface.decodeFunctionData('lockWallet', PQExec.submitData({ kind: 'lock', epoch: 2, nonce: 0 }, SCENARIO.wallet, bundle)));
+});
+
 function buildPlans() {
   const upgrade = PQExec.safeDefaultUpgrade(SCENARIO);
   const created = PQExec.safeDefaultNewWallet({

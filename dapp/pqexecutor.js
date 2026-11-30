@@ -400,6 +400,115 @@
     return { plan, keys: plan.keys, missing: [] };
   }
 
+  // ── operating a locked wallet ─────────────────────────────────────────
+  // Proposals live in the coordination database (pq_proposals, with
+  // pq_signatures), admitted by the service only after it has checked the
+  // first signature on chain. None of that is believed here: the digest is
+  // recomputed from the row's own fields, and every signature is verified
+  // against keys and signers read from the chain before it counts.
+
+  /** Typed data a proposal row signs, from its own fields. ctx: { chainId, executor, multisig }. */
+  function proposalTypedData(row, ctx) {
+    const base = { chainId: Number(ctx.chainId), executor: ctx.executor, multisig: ctx.multisig, epoch: Number(row.epoch) };
+    switch (row.kind) {
+      case 'execute':
+        return executeTypedData({
+          ...base, target: row.target, value: String(row.value), data: row.call_data,
+          nonce: Number(row.nonce), deadline: Number(row.deadline),
+        });
+      case 'cancel': return cancelTypedData({ ...base, hashes: row.hashes });
+      case 'cancelWallet': return cancelWalletTypedData({ ...base, txHashes: row.hashes });
+      case 'lock': return lockTypedData({ ...base, nonce: Number(row.nonce) });
+      default: throw new Error('PQExec: unknown proposal kind');
+    }
+  }
+
+  /** The digest a stored proposal row signs, from its own fields. */
+  function proposalDigest(row, ctx) {
+    return hashTyped(proposalTypedData(row, ctx));
+  }
+
+  function bytesOf(h) {
+    if (typeof h !== 'string' || !/^0x([0-9a-fA-F]{2})*$/.test(h)) throw new Error('PQExec: bad hex');
+    const b = new Uint8Array((h.length - 2) / 2);
+    for (let i = 0; i < b.length; i++) b[i] = parseInt(h.substr(2 + 2 * i, 2), 16);
+    return b;
+  }
+
+  /**
+   * The signatures on a proposal that verify here, against chain state:
+   * state = { keys: [{ verifier, id, publicKey }], ecdsaSigners: [address] }.
+   * A post-quantum signature counts only for an SLH-DSA key (the scheme this
+   * interface signs with), only if its stored signer is that key's id, and
+   * only if it verifies; an ECDSA one only if it recovers to its stored signer
+   * and that signer is in the on-chain hybrid set. libs = { SlhDsa }.
+   * Returns { pq: [{ keyIndex, signature }], ecdsa: [{ signer, signature }] }.
+   */
+  function verifiedSignatures(sigs, digest, state, dep, libs) {
+    const out = { pq: [], ecdsa: [] };
+    const slh = String(dep.verifiers.slhdsa).toLowerCase();
+    const signers = (state.ecdsaSigners || []).map((a) => String(a).toLowerCase());
+    const seenKey = new Set(), seenSigner = new Set();
+    for (const s of sigs || []) {
+      try {
+        if (s.kind === 'pq') {
+          const i = Number(s.key_index);
+          const k = state.keys[i];
+          if (!k || seenKey.has(i)) continue;
+          if (String(k.verifier).toLowerCase() !== slh) continue;
+          if (String(s.signer).toLowerCase() !== String(k.id).toLowerCase()) continue;
+          if (!libs.SlhDsa.verify(bytesOf(k.publicKey), bytesOf(digest), bytesOf(s.signature))) continue;
+          seenKey.add(i);
+          out.pq.push({ keyIndex: i, signature: s.signature });
+        } else if (s.kind === 'ecdsa') {
+          const who = ethers().recoverAddress(digest, s.signature).toLowerCase();
+          if (who !== String(s.signer).toLowerCase() || !signers.includes(who) || seenSigner.has(who)) continue;
+          seenSigner.add(who);
+          out.ecdsa.push({ signer: who, signature: s.signature });
+        }
+      } catch (e) { /* an unverifiable signature simply does not count */ }
+    }
+    return out;
+  }
+
+  /**
+   * A submittable bundle from verified signatures, or how many are missing.
+   * state = { threshold, ecdsaThreshold }. Returns
+   * { ready, sigs: [{ key, signature }], ecdsa: hex, needPQ, needECDSA }.
+   */
+  function bundleFrom(verified, state) {
+    const pq = verified.pq.slice().sort((a, b) => a.keyIndex - b.keyIndex).slice(0, Number(state.threshold));
+    const ec = verified.ecdsa.slice().sort((a, b) => (BigInt(a.signer) < BigInt(b.signer) ? -1 : 1)).slice(0, Number(state.ecdsaThreshold));
+    const needPQ = Math.max(0, Number(state.threshold) - pq.length);
+    const needECDSA = Math.max(0, Number(state.ecdsaThreshold) - ec.length);
+    return {
+      ready: needPQ === 0 && needECDSA === 0,
+      sigs: pq.map((x) => ({ key: x.keyIndex, signature: x.signature })),
+      ecdsa: ec.length ? root.HashSig.packEcdsa(ec.map((x) => ({ signer: x.signer, signature: x.signature }))) : '0x',
+      needPQ, needECDSA,
+    };
+  }
+
+  /** Calldata to submit a proposal with a ready bundle. */
+  function submitData(row, multisig, bundle) {
+    const iface = new (ethers().Interface)(ABI);
+    switch (row.kind) {
+      case 'execute':
+        return iface.encodeFunctionData('execute', [multisig, row.target, String(row.value), row.call_data, Number(row.deadline), bundle.sigs, bundle.ecdsa]);
+      case 'cancel': return iface.encodeFunctionData('cancel', [multisig, row.hashes, bundle.sigs, bundle.ecdsa]);
+      case 'cancelWallet': return iface.encodeFunctionData('cancelWallet', [multisig, row.hashes, bundle.sigs, bundle.ecdsa]);
+      case 'lock': return iface.encodeFunctionData('lockWallet', [multisig, bundle.sigs, bundle.ecdsa]);
+      default: throw new Error('PQExec: unknown proposal kind');
+    }
+  }
+
+  /** Calldata to release a matured execute entry (permissionless). */
+  function executeQueuedData(row, multisig) {
+    return new (ethers().Interface)(ABI).encodeFunctionData('executeQueued', [
+      multisig, row.target, String(row.value), row.call_data, Number(row.nonce), Number(row.epoch), Number(row.deadline),
+    ]);
+  }
+
   root.PQExec = {
     ABI, WALLET_ABI, FACTORY_ABI, MAX_KEYS, MAX_THRESHOLD,
     keyId, sortKeys, bundle, configureData,
@@ -411,5 +520,6 @@
     packEcdsa: (entries) => root.HashSig.packEcdsa(entries),
     safeDefaultNewWallet, safeDefaultUpgrade, walletSalt,
     DEPLOYMENTS, deployment, PQ_KEY_TYPES, keyAttestationTypedData, verifyKeyAttestation, upgradeFromRegistry,
+    proposalTypedData, proposalDigest, verifiedSignatures, bundleFrom, submitData, executeQueuedData,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

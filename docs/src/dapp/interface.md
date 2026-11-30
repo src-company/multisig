@@ -348,9 +348,46 @@ Keys read back from the database are re-verified in the browser before they
 go into a proposal, so a stored row cannot substitute anyone's key for an
 owner's.
 
-**Not yet:** operating a vault after the upgrade (post-quantum proposals,
-signatures and submission through the executor), and creating a new vault
-with post-quantum keys from the start. Until those land, the upgrade should
-not be executed on a vault you need to use from this interface. Under the
-interim plan the feature is not switched on anywhere: no deployment is listed.
+### Operating a vault on PQExecutor
 
+Once a vault's executor is `PQExecutor`, the QUANTUM tab becomes the place to
+operate it.
+
+- **Finding the vault.** After lockdown the vault's only on-chain owner is
+  the executor, so the coordination record no longer lists your account as an
+  owner. The app also loads every vault this browser holds your post-quantum
+  key for. It keeps a vault in your list only if its sole on-chain owner is
+  its own executor **and** this browser holds your key for it, so the listing
+  never rests on the database's word.
+- **State from the chain.** The executor's threshold, keys, hybrid signers,
+  timelock and epoch are all read from the chain.
+- **Proposals.** Proposals and their signatures come from the coordination
+  service. Every digest is recomputed from the proposal's own fields, and
+  every signature is verified in the browser before it counts:
+  - SLH-DSA signatures are checked against the on-chain key;
+  - wallet signatures must recover to a signer in the on-chain hybrid set.
+- **Status from the chain.** Status is collecting signatures, queued, ready,
+  lapsed, closed, stale or expired, read from the executor's queue, nonce and
+  epoch.
+- **New transaction.** Enter a target, an amount and optional calldata. The
+  app signs with your post-quantum key, which takes a few seconds in the
+  browser. If you are a hybrid signer, your wallet also signs the same typed
+  data.
+- **The other actions:**
+  - **Sign** adds your signatures to someone else's proposal.
+  - **Submit** appears once enough valid signatures are collected.
+  - **Release** sends a matured entry, and anyone may press it.
+  - **Propose cancel** stops a queued entry, as an immediate brake once
+    signed.
+  - **Propose lock now** appears if the executor is installed but the vault
+    is not yet locked down.
+  - **Propose cancelling them** clears entries still waiting in the vault's
+    own queue.
+
+To create a quantum-safe vault from scratch, create it normally, then run the
+upgrade from the QUANTUM tab. On a vault without a timelock it executes
+immediately. A dedicated option in the create flow is not built yet.
+
+Under the interim plan the feature is not switched on anywhere: no deployment
+is listed in `pqexecutor.js` until `PQExecutor` is deployed after its external
+audit.

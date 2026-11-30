@@ -61,8 +61,9 @@ vm.runInContext(`
   function render() {}
   function esc(s) { return String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'); }
   var NETS = [{ name: 'ETHEREUM', id: 1 }, { name: 'SEPOLIA', id: 11155111, test: true }];
+  var ethers = globalThis.ethers;
 `, Object.assign(sandbox, { STORE }));
-const NEEDED = ['pqTestnet', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ'];
+const NEEDED = ['pqTestnet', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS'];
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + NEEDED.map(n => `globalThis.${n} = ${n};`).join('\n'), sandbox);
 const { PQExec, ethers } = sandbox;
 
@@ -144,13 +145,48 @@ test('the upgrade is offered only once every owner has a verified key', () => {
   assert.match(html, /doProposePQUpgrade\(\)/);
 });
 
-test('a vault already on PQExecutor, or locked down, is not offered the upgrade again', () => {
-  sandbox.S.pq = { [key]: { loading: false, dep: DEP, rows: [row(1n), row(3n)] } };
+test('a vault on PQExecutor gets the operating view, not the upgrade', () => {
+  const state = { threshold: 2, nonce: 0, epoch: 1, ecdsaThreshold: 2, delay: 0,
+    keys: [{ verifier: DEP.verifiers.slhdsa, id: '0x' + '11'.repeat(32), publicKey: '0x' + '01'.repeat(32) }],
+    ecdsaSigners: OWNERS.map((o) => o.toLowerCase()) };
+  sandbox.S.pq = { [key]: { loading: false, dep: DEP, rows: [], op: { state, proposals: [] } } };
+  // Installed but not locked: the operating view offers the lock.
   let html = sandbox.renderPQ(vault({ executor: DEP.executor }), false);
-  assert.match(html, /ALREADY THIS VAULT'S EXECUTOR/);
   assert.doesNotMatch(html, /doProposePQUpgrade\(\)/);
+  assert.match(html, /2 OF 1 POST-QUANTUM SIGNATURES \+ 2 OF 2 WALLET SIGNATURES \(HYBRID\)/);
+  assert.match(html, /doPQLock\(\)/);
+  assert.match(html, /NO POST-QUANTUM PROPOSALS YET/);
+  // Locked: no lock offer; the new-transaction form is there.
   html = sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false);
-  assert.match(html, /LOCKED DOWN UNDER PQEXECUTOR/);
+  assert.doesNotMatch(html, /doPQLock\(\)/);
+  assert.match(html, /PROPOSE AND SIGN/);
+});
+
+test('proposal actions follow status, signatures and whether you have signed', () => {
+  vm.runInContext(`you = ${JSON.stringify(OWNERS[0])};`, sandbox);
+  const myPk = '0x' + '01'.repeat(32);
+  STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: myPk, secretKey: '0x00' });
+  const state = { threshold: 1, nonce: 3, epoch: 1, ecdsaThreshold: 0, delay: 86400,
+    keys: [{ verifier: DEP.verifiers.slhdsa, id: '0x' + '11'.repeat(32), publicKey: myPk }], ecdsaSigners: [] };
+  const row = (extra) => ({ kind: 'execute', target: A(0xdead), value: '1000000000000000000', call_data: '0x', description: 'pay', ...extra });
+  const prop = (status, signed, ready) => ({ row: row(), digest: '0x' + 'aa'.repeat(32), status,
+    ver: { pq: signed ? [{ keyIndex: 0, signature: '0x' }] : [], ecdsa: [] }, bundle: { ready } });
+  const proposals = [prop('open', false, false), prop('open', true, true), prop('ready', true, true), prop('queued', true, true), prop('closed', true, true), prop('stale', true, true)];
+  sandbox.S.pq = { [key]: { loading: false, dep: DEP, rows: [], op: { state, proposals } } };
+  const html = sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false);
+  const cards = html.split('<div class="tx">').slice(1);
+  assert.strictEqual(cards.length, 6);
+  assert.match(cards[0], /doPQSign\(0\)/);
+  assert.doesNotMatch(cards[0], /doPQSubmit/);
+  assert.match(cards[1], /doPQSubmit\(1\)/);
+  assert.doesNotMatch(cards[1], /doPQSign/);
+  assert.match(cards[2], /doPQRelease\(2\)/);
+  assert.match(cards[2], /doPQCancelEntry\(2\)/);
+  assert.match(cards[3], /doPQCancelEntry\(3\)/);
+  assert.doesNotMatch(cards[3], /doPQRelease/);
+  assert.doesNotMatch(cards[4] + cards[5], /onclick/);
+  assert.match(cards[0], /SEND 1\.0 ETH TO/);
+  delete STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])];
 });
 
 test('your key: create, then register, then registered', () => {
