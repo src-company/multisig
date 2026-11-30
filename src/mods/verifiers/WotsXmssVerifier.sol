@@ -19,6 +19,13 @@ import {IPQVerifier} from "../interfaces/IPQVerifier.sol";
 ///               with path.length == height and leaf < 2^height
 ///
 /// Returns the leaf as `oneTime`; the executor burns it.
+///
+/// Domain separation: the chain-step address carries no type byte (it is 0),
+/// unlike the leaf (1) and node (2) addresses. Chain steps stay distinct by
+/// input length (96 bytes, against 2,208 for leaves and 128 for nodes) and
+/// because `leaf < 2^32` keeps the leaf field below the type byte. Kept for
+/// compatibility with HashSigExecutor keys; TargetSumXmssVerifier tags all
+/// three.
 contract WotsXmssVerifier is IPQVerifier {
     uint256 constant MAX_HEIGHT = 32;
 

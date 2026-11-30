@@ -371,6 +371,7 @@
   /** Refuses a key whose state is malformed rather than signing with it. */
   function checkKey(key) {
     if (!key || key.v !== 1) throw new Error('HashSig: unknown key format');
+    if (key.scheme !== undefined && key.scheme !== 'wots') throw new Error('HashSig: this is a ' + key.scheme + ' key, not a WOTS key');
     checkHeight(key.height);
     if (!Number.isInteger(key.next) || key.next < 0 || key.next > 2 ** key.height) {
       throw new Error('HashSig: key counter is corrupt; restore it, then syncWithChain and skip a margin');

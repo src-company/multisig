@@ -158,12 +158,13 @@ test('a corrupt counter or tree is refused before any leaf is spent', async () =
     { ...KEY, v: 2 },
     { ...KEY, root: KEY.tree[0][0] },
     { ...KEY, tree: KEY.tree.slice(0, 3) },
+    { ...KEY, scheme: 'targetsum' },
   ];
   for (const [i, k] of bad.entries()) {
     let persisted = false;
     await assert.rejects(
       HashSig.sign(k, id('corrupt'), { keyIndex: 0, persist: async () => { persisted = true; } }),
-      /corrupt|format|tree/,
+      /corrupt|format|tree|not a WOTS key/,
       'case ' + i
     );
     assert.strictEqual(persisted, false, 'case ' + i);

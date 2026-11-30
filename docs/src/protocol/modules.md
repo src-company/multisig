@@ -1,12 +1,12 @@
 # Modules
 
-`src/mods/` holds six module contracts. Each is a **singleton**: deployed once,
+`src/mods/` holds seven module contracts, plus the signature verifiers in `src/mods/verifiers/`. Each is a **singleton**: deployed once,
 serving every multisig, with all per-wallet state keyed by `msg.sender`. A wallet
 opts in by making itself the caller — through
 [`createWithCalls`](deployment.md#deploying-with-module-setup) at birth, or through
 `execute` afterwards — and by setting the module as its `executor`.
 
-Only `TimelockExecutor` has a canonical deployment; the other five are reference
+Only `TimelockExecutor` has a canonical deployment; the others are reference
 implementations, meant to be read as patterns and deployed by whoever needs them.
 
 | Module              | Role                                       | Safe/Zodiac equivalent            |
@@ -16,7 +16,8 @@ implementations, meant to be read as patterns and deployed by whoever needs them
 | `SpendingAllowance` | Executor                                   | Safe AllowanceModule              |
 | `SocialRecovery`    | Executor                                   | Safe SocialRecoveryModule         |
 | `DeadmanSwitch`     | Post-guard + executor (vanity `0x1111` suffix) | Zodiac Dead Man's Switch      |
-| `HashSigExecutor`   | Executor (experimental)                    | —                                 |
+| `PQExecutor`        | Executor (experimental, post-quantum)      | —                                 |
+| `HashSigExecutor`   | Executor (superseded by `PQExecutor`)      | —                                 |
 
 Every one of them holds the [executor's full authority](executor.md#the-bypass)
 while installed.
@@ -154,7 +155,115 @@ whose heartbeat will never be fed.
 `claim` sweeps the wallet's **entire ETH balance** to the beneficiary and reverts
 while the balance is zero. Tokens are not swept.
 
+## PQExecutor
+
+> **Experimental.** Not audited in its current form and not deployed. It is the
+> post-quantum executor going forward. It succeeds `HashSigExecutor` (below)
+> and has the findings of that module's
+> [external review](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-hashsig.md) addressed.
+
+One executor for every post-quantum signature scheme. Each key names a
+**verifier contract** and its public-key bytes, so one wallet can mix schemes.
+Adding a scheme means deploying a small verifier, with no executor migration.
+Verifiers are called read-only and cannot touch the executor's state. A flaw in
+one scheme only affects the keys that name it, and in hybrid mode it cannot
+move funds alone.
+
+```solidity
+configure(KeyInput[] keys, uint16 threshold, address[] ecdsaSigners, uint16 ecdsaThreshold)  // by the wallet
+execute(address multisig, address target, uint256 value, bytes data, uint48 deadline, Sig[] sigs, bytes ecdsa)
+executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline)
+cancel(address multisig, bytes32[] hashes, Sig[] sigs, bytes ecdsa)          // module queue, many per bundle
+cancelWallet(address multisig, bytes32[] txHashes, Sig[] sigs, bytes ecdsa)  // wallet queue, many per bundle
+lockWallet(address multisig, Sig[] sigs, bytes ecdsa)                        // immediate lockdown
+```
+
+### Schemes
+
+| Verifier | Scheme | State | Signature | Verify gas |
+|---|---|---|---|---|
+| `SlhDsaSha2_128sVerifier` | SLH-DSA-SHA2-128s, FIPS 205 | Stateless | 7,856 B | ~890k |
+| `TargetSumXmssVerifier` | Target-sum Winternitz XMSS, keccak256 | Stateful | 2,176 + 32·h B | ~81k at h=10, fixed |
+| `WotsXmssVerifier` | WOTS w=16 XMSS, keccak256 (HashSigExecutor's scheme) | Stateful | 2,272 + 32·h B | ~85–100k at h=10 |
+
+- **SLH-DSA** follows the standard exactly, using the SHA-256 precompile. It
+  matches all 28 applicable NIST ACVP test vectors (the 14 pre-hash cases are
+  out of scope) and agrees with noble's implementation. It is stateless: a key
+  signs any number of times and there is nothing to track, so it is the safe
+  default. Calldata adds roughly 125–315k gas per signature.
+- **Target-sum** drops the checksum chains. The signer grinds a randomiser
+  (about 93 tries on average) until the message digits sum to exactly 480. That
+  makes verification a fixed 480 chain steps, about 13% cheaper than classic
+  WOTS on average with no spread. The encoding space is about 2^249.5.
+- **WOTS** is the original scheme. Today's `dapp/hashsig.js` keys work with it
+  unchanged.
+
+A verifier must never revert on malformed input, and must bind a stateful
+signature to its one-time index (`src/mods/interfaces/IPQVerifier.sol`).
+Stateful indexes are burned per key, per chain. The executor itself never burns
+anything for a stateless key.
+
+### How it fits the wallet
+
+- **One timelock.** `execute` queues for the wallet's own `delay()`, read at
+  queue time. There is no separate module delay to fall out of step with it.
+  A matured entry can be released for `GRACE` (14 days) and then expires.
+- **Freshness.** Every digest carries the wallet's `epoch`, which `configure`
+  bumps. Rotating keys or thresholds kills every outstanding signature and
+  queued entry made under the old set. Execute bundles also carry a signed
+  `deadline`.
+- **Brakes.** `cancel` (the module's queue) and `cancelWallet` (the wallet's own
+  queue) are immediate at threshold. Each takes a list of entries, and skips
+  entries already gone. Both always verify and burn, so a late cancel never
+  leaves published signatures on unburned leaves.
+- **Lockdown.** `lockWallet` makes the module the wallet's sole owner
+  immediately, at threshold. Until then, the wallet's ECDSA owners keep full
+  authority after the wallet delay. Lockdown moves no funds: anything that
+  does still waits out the timelock. Clear what the owners queued before it
+  with `cancelWallet`.
+- **Hybrid mode,** as in `HashSigExecutor`. With `ecdsaThreshold != 0`, every
+  action (cancels and lock included) also needs ECDSA signatures from a signer
+  set held in the module.
+
+### The safe default
+
+`dapp/pqexecutor.js` builds the recommended setup in one transaction, so users
+don't choose schemes:
+
+- one stateless SLH-DSA key per owner;
+- hybrid mode with the owners' existing wallets;
+- lockdown.
+
+There are two forms:
+
+- `safeDefaultNewWallet` creates a wallet that is locked down from birth.
+- `safeDefaultUpgrade` is one batch for an existing wallet, proposed through its
+  normal flow. It configures the module, installs it, locks the wallet down and
+  cancels pending wallet-queue entries.
+
+Both are pinned byte for byte against a Solidity rebuild, and run end to end on
+real wallets (`test/PQExecutorPlans.t.sol`). EIP-7702 accounts cannot be locked
+down, so the upgrade must not be offered to them.
+
+### Deploying
+
+`script/DeployPQ.s.sol` deploys the executor and the three verifiers through
+CreateX CREATE3. Addresses depend only on the deployer and the salt, not on the
+bytecode, so they survive audit-driven code changes and match on every chain.
+
+Every salt is **bound to the deployer**. With CREATE3 an open salt would let
+anyone deploy arbitrary code at the address first. The consequence is that only
+that deployer key can ever fill these addresses on any chain, so for mainnet the
+key needs protecting.
+
+The script refuses mainnet unless `ALLOW_MAINNET=true`, and is tested against
+CreateX's real bytecode (`test/DeployPQ.t.sol`).
+
 ## HashSigExecutor
+
+> **Superseded by `PQExecutor`.** Kept as the externally reviewed reference;
+> it will not be deployed. The sections below describe its behaviour, most of
+> which `PQExecutor` shares. The differences are listed above.
 
 > **Experimental.** Not audited and not deployed. Read it as groundwork for
 > moving wallets off elliptic curves, not as a module to put funds behind yet.
