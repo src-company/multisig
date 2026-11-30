@@ -70,7 +70,7 @@ vm.runInContext(`
 `, Object.assign(sandbox, { STORE }));
 const NEEDED = ['pqTestnet', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS',
   'pqPendingSlot', 'pqPendingKey', 'pqAdoptPending', 'pqDeployContext', 'renderCreatePQ', 'deployGasEstimate',
-  'fmtDelay', 'fmtEta', 'pqStatusNow', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr'];
+  'fmtDelay', 'fmtEta', 'pqStatusNow', 'PQ_EXECUTOR_BY_CHAIN', 'pqLockedVault', 'pqSigLabel', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr'];
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + NEEDED.map(n => `globalThis.${n} = ${n};`).join('\n'), sandbox);
 const { PQExec, ethers } = sandbox;
 
@@ -314,4 +314,34 @@ test('a key backup is checked before it is restored', () => {
   const forged = '0x' + '00'.repeat(32) + sk.slice(66);
   assert.match(sandbox.pqCheckBackup({ ...good, secretKey: forged }, OWNERS[0]).why, /DOES NOT SIGN/);
   assert.strictEqual(sandbox.pqCheckBackup({ ...good, vault: null }, OWNERS[0]).ok, true);
+});
+
+test('a vault locked to PQExecutor is recognised from its executor and sole owner', () => {
+  for (const [id, d] of Object.entries(PQExec.DEPLOYMENTS)) {
+    if (d.executor) assert.strictEqual(sandbox.PQ_EXECUTOR_BY_CHAIN[id], d.executor.toLowerCase());
+  }
+  const X = PQExec.DEPLOYMENTS[11155111].executor;
+  assert.strictEqual(sandbox.pqLockedVault(vault({ executor: X, loadedOwners: [X] })), true);
+  assert.strictEqual(sandbox.pqLockedVault(vault({ executor: X })), false); // installed, owners not removed
+  assert.strictEqual(sandbox.pqLockedVault(vault({ executor: A(0x99), loadedOwners: [A(0x99)] })), false);
+  const v = vault({ executor: X, loadedOwners: [X] });
+  sandbox.S.pq = {};
+  assert.strictEqual(sandbox.pqSigLabel(v), 'QUANTUM-SAFE');
+  sandbox.S.pq = { [key]: { op: { state: { threshold: 2, keys: [1, 2], ecdsaThreshold: 2, ecdsaSigners: [1, 2] } } } };
+  assert.strictEqual(sandbox.pqSigLabel(v), '2/2 PQ + 2/2 WALLET');
+});
+
+test('the screens route a vault locked to PQExecutor to QUANTUM, using the deployed address', () => {
+  for (const [chain, d] of Object.entries(PQExec.DEPLOYMENTS)) {
+    if (d.executor) assert.strictEqual(sandbox.PQ_EXECUTOR_BY_CHAIN[chain], d.executor.toLowerCase(), 'routing address matches deployment on ' + chain);
+  }
+  for (const chain of Object.keys(sandbox.PQ_EXECUTOR_BY_CHAIN)) assert.ok(PQExec.deployment(Number(chain)), 'every routed chain is deployed');
+  const X = PQExec.deployment(11155111).executor;
+  assert.strictEqual(sandbox.pqLockedVault(vault({ executor: X, loadedOwners: [X] })), true);
+  assert.strictEqual(sandbox.pqLockedVault(vault({ executor: X })), false, 'installed but not locked');
+  assert.strictEqual(sandbox.pqLockedVault(vault({ executor: A(0x99), loadedOwners: [A(0x99)] })), false, 'another executor');
+  sandbox.S.pq = { [key]: { op: { state: { threshold: 2, keys: [1, 2], ecdsaThreshold: 2, ecdsaSigners: [1, 2] } } } };
+  assert.strictEqual(sandbox.pqSigLabel(vault()), '2/2 PQ + 2/2 WALLET');
+  sandbox.S.pq = {};
+  assert.strictEqual(sandbox.pqSigLabel(vault()), 'QUANTUM-SAFE');
 });

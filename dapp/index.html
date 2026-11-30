@@ -6049,11 +6049,13 @@ function renderDeployOverlay(){
     summary = `<div style="margin-top:4px;margin-bottom:16px">
       <div style="font-size:9px;color:var(--d);letter-spacing:1px;margin-bottom:4px">${n} OWNER${n>1?'S':''} &middot; IMMUTABLE WITHOUT A MULTISIG VOTE</div>
       ${ownerRows}
-      <div class="rrow"><span>SIGNATURES</span><b>${ct.thresh} OF ${n}</b></div>
+      ${ct.pq?`<div class="rrow"><span>SIGNATURES</span><b>${ct.pq.threshold} OF ${ct.pq.keys.length} POST-QUANTUM + ${ct.pq.threshold} OF ${ct.pq.signers.length} WALLET</b></div>
+      <div class="rrow"><span>SIGNERS</span><b>${ct.pq.signers.map(a=>esc(shortAddr(ethers.getAddress(a)))+(ct.connectedAddress&&a===ct.connectedAddress.toLowerCase()?' (YOU)':'')).join(' &middot; ')}</b></div>`
+      :`<div class="rrow"><span>SIGNATURES</span><b>${ct.thresh} OF ${n}</b></div>`}
       <div class="rrow"><span>TIMELOCK</span><b${ct.del>0?'':' class="hi"'}>${ct.del>0?esc(fmtD(ct.del)):'NONE &middot; EXECUTES AT QUORUM'}</b></div>
       ${ct.del>0?`<div class="rrow"><span>INSTANT EXECUTION</span><b>${ct.wantForward?'ENABLED &middot; ALL OWNERS SKIP THE DELAY':'DISABLED'}</b></div>`:''}
       ${ct.wns?`<div class="rrow"><span>IDENTITY</span><b${d.wnsAvail===true?'':' class="hi"'}>${esc(ct.wns.full.toUpperCase())} &middot; ${d.wnsAvail===true?'FREE, CLAIMED ON ETHEREUM':d.wnsAvail===false?'NO LONGER AVAILABLE':'AVAILABILITY UNCONFIRMED'}</b></div>`:''}
-      <div class="rrow"><span>CALL</span><b>${ct.wantForward||ct.wns?'createWithCalls()':'create()'}</b></div>
+      <div class="rrow"><span>CALL</span><b>${ct.wantForward||ct.wns||ct.pq?'createWithCalls()':'create()'}</b></div>
       <div class="rrow"><span>FACTORY</span><b>${xa(FACTORY, shortAddr(FACTORY))}</b></div>
     </div>`;
   }
@@ -6066,7 +6068,7 @@ function renderDeployOverlay(){
     const shortfall = d.steps.reduce((m,s)=>(s.pf&&s.pf.gasShort!=null&&s.pf.gasShort>m)?s.pf.gasShort:m, 0n);
     const noFac = d.steps.some(s=>s.pf&&s.pf.factoryOk===false);
     const badImpl = d.steps.some(s=>s.pf&&s.pf.implOk===false);
-    const notOwner = d.ctx && d.ctx.deployerIsOwner === false;
+    const notOwner = d.ctx && d.ctx.deployerIsOwner === false && !d.ctx.pq;
     const fpVoid = d.ctx && d.ctx.fastPathVoid === true;
     const unread = d.steps.some(s=>!s.pf||s.pf.factoryOk===null||s.pf.gasOk===null);
     // The review screen is now the checkpoint for every deploy, clean ones
@@ -6306,7 +6308,7 @@ function renderDash(v,mob){
     </div>
     <div style="font-size:11px;color:var(--d);letter-spacing:2px;margin-top:8px">NO BALANCES</div>`}
     <div class="meta">
-      <span>${v.threshold}/${v.ownerCount} SIG</span>
+      <span>${pqLockedVault(v) ? pqSigLabel(v) : `${v.threshold}/${v.ownerCount} SIG`}</span>
 ${/* When this vault executes, as one bracketed clause. The delay and the one
            thing that voids it are a single sentence — "1D TIMELOCK, unless every
            owner signs, in which case none" — so the accent rule brackets both.
@@ -6344,8 +6346,11 @@ ${/* Topping up is the one action here that needs no signature, no quorum and no
     ${!S.demoMode&&v.address&&ethers.isAddress(v.address)?`<div style="margin-top:14px"><button class="alt-link" id="topup-btn" style="display:inline-flex;align-items:center;gap:6px" onclick="openTopUp()"><span style="font-size:11px;line-height:1" aria-hidden="true">&#8595;</span> TOP UP</button></div>`:""}
   </div>
   ${renderSlowOutbound(v,mob)}
+  ${pqLockedVault(v) ? `<div class="sec"><span>QUANTUM-SAFE VAULT</span><span class="line"></span>
+    <button class="btn btn-fill btn-sm" onclick="S.view='ADMIN';S.adminTab='QUANTUM';S.showTx=false;render()">OPEN QUANTUM &rarr;</button></div>
+  <div class="admin-note">THIS VAULT IS LOCKED DOWN TO PQEXECUTOR. NEW TRANSACTIONS, SIGNATURES, RELEASES AND CANCELS ARE IN ADMIN &rarr; QUANTUM.</div>` : ''}
   <div class="sec"><span>QUEUE</span><span class="line"></span>
-    ${S.showTx?"":`<button class="btn btn-outline btn-sm" onclick="openTxBuilder()">+ NEW</button>`}
+    ${S.showTx||pqLockedVault(v)?"":`<button class="btn btn-outline btn-sm" onclick="openTxBuilder()">+ NEW</button>`}
   </div>
   ${S.showTx?renderTxBuilder(v,mob):""}
   ${/* An empty queue is the common resting state, not an event. On a phone the
@@ -8347,7 +8352,7 @@ function renderCreatePQ(c){
     if(isYou) return `<div class="policy-note" style="margin:6px 0 0">OWNER ${i+1}: ${pending ? 'USES YOUR KEY FROM THIS BROWSER' : 'CREATE YOUR KEY ABOVE'}</div>`;
     const k = String(o.pqKey||'').trim();
     const bad = k && !/^0x[0-9a-fA-F]{64}$/.test(k);
-    return `<input class="inp" id="cf-pq-${i}" aria-label="Owner ${i+1} post-quantum public key" aria-invalid="${bad?'true':'false'}" style="${bad?'border-color:var(--r)':''}" placeholder="OWNER ${i+1} POST-QUANTUM PUBLIC KEY (0x + 64 HEX)" value="${esc(o.pqKey||'')}" oninput="S.cf.owners[${i}].pqKey=this.value.trim()" onchange="render()">${bad?`<div class="policy-note" style="margin:4px 0 0">A POST-QUANTUM PUBLIC KEY IS 0x FOLLOWED BY 64 HEX CHARACTERS</div>`:''}`;
+    return `<input class="inp" id="cf-pq-${i}" aria-label="Owner ${i+1} post-quantum public key" aria-invalid="${bad?'true':'false'}" style="${bad?'border-color:var(--r)':''}" placeholder="OWNER ${i+1} PQ PUBLIC KEY (0x…)" value="${esc(o.pqKey||'')}" oninput="S.cf.owners[${i}].pqKey=this.value.trim()" onchange="render()">${bad?`<div class="policy-note" style="margin:4px 0 0">A POST-QUANTUM PUBLIC KEY IS 0x FOLLOWED BY 64 HEX CHARACTERS</div>`:''}`;
   }).join('');
   return toggle + mine + `<div style="margin-top:8px">${rows}</div>
     <div class="policy-note" style="margin:8px 0 0">Born locked down: the vault's only owner is PQExecutor. Deploys to one chain. Co-owners open the vault by its address and press ADOPT in Admin &rarr; QUANTUM. Every owner should export a key backup: without the key in a browser, that owner cannot sign.</div></div>`;
@@ -8473,7 +8478,7 @@ DELAY       ${ds>0?c.delayVal+c.delayUnit+" ("+ds+"s)":"0 &mdash; UNLOCKED"}${ds
 NETWORK     ${net.name} (${net.id})
 TOKENS      ${toks.join(", ")}
 FACTORY     <a href="${explorerBase}/address/${FACTORY}" target="_blank" rel="noopener" style="color:var(--a);text-decoration:none;border-bottom:1px solid var(--ln)">${FACTORY.slice(0,10)}...${FACTORY.slice(-4)}</a>
-EXECUTOR    ${ds>0?`<a href="${explorerBase}/address/${TIMELOCK_EXECUTOR}" target="_blank" rel="noopener" style="color:var(--a);text-decoration:none;border-bottom:1px solid var(--ln)">${TIMELOCK_EXECUTOR}</a>`:"NONE &mdash; UNLOCKED VAULT"}
+EXECUTOR    ${c.pq&&PQ_EXECUTOR_BY_CHAIN[net.id]?`<a href="${explorerBase}/address/${PQ_EXECUTOR_BY_CHAIN[net.id]}" target="_blank" rel="noopener" style="color:var(--a);text-decoration:none;border-bottom:1px solid var(--ln)">${ethers.getAddress(PQ_EXECUTOR_BY_CHAIN[net.id])}</a> (PQEXECUTOR)`:ds>0?`<a href="${explorerBase}/address/${TIMELOCK_EXECUTOR}" target="_blank" rel="noopener" style="color:var(--a);text-decoration:none;border-bottom:1px solid var(--ln)">${TIMELOCK_EXECUTOR}</a>`:"NONE &mdash; UNLOCKED VAULT"}
 METHOD      ${(c.fastPath&&ds>0)||c.wns||c.pq?"createWithCalls()":"create()"}${c.pq?`
 QUANTUM     PQExecutor, hybrid, locked down`:""}</div><div class="sep"></div>`:""}
       <span class="lbl" id="lbl-network">NETWORK</span>
@@ -8484,8 +8489,8 @@ QUANTUM     PQExecutor, hybrid, locked down`:""}</div><div class="sep"></div>`:"
         </button>
         ${on?`<div class="net-tokens">${t.map(tk=>`<span>${tk}</span>`).join("")}${n.test?'<span style="opacity:.5">+ CUSTOM</span>':""}</div>`:""}
       </div>${i===BTC_ROW_AFTER?`<div>${BTC_ROW}</div>`:''}`}).join("")}</div>
-      <span class="lbl" id="lbl-clone" style="display:block;margin-top:20px">CLONE TO OTHER CHAINS <span class="dim">&middot; SAME ADDRESS</span></span>
-      <div class="token-pills" role="group" aria-labelledby="lbl-clone">${NETS.map((n,i)=>i===c.net?'':`<button class="pill${(c.clone||[]).includes(i)?' on':''}" aria-pressed="${(c.clone||[]).includes(i)}" onclick="toggleClone(${i})">${chainIcon(n.id)}${esc(n.name)}${n.test?'<span class="pill-test">TEST</span>':''}</button>`).filter(Boolean).join('')}${renderBtcPill(c)}</div>
+      ${c.pq?'':`<span class="lbl" id="lbl-clone" style="display:block;margin-top:20px">CLONE TO OTHER CHAINS <span class="dim">&middot; SAME ADDRESS</span></span>
+      <div class="token-pills" role="group" aria-labelledby="lbl-clone">${NETS.map((n,i)=>i===c.net?'':`<button class="pill${(c.clone||[]).includes(i)?' on':''}" aria-pressed="${(c.clone||[]).includes(i)}" onclick="toggleClone(${i})">${chainIcon(n.id)}${esc(n.name)}${n.test?'<span class="pill-test">TEST</span>':''}</button>`).filter(Boolean).join('')}${renderBtcPill(c)}</div>`}
       ${(()=>{const sel=[c.net,...(c.clone||[])].map(i=>NETS[i]).filter(Boolean);const mixed=sel.some(n=>n.test)&&sel.some(n=>!n.test);return mixed?`<div style="margin-top:12px;font-size:9px;letter-spacing:1px;color:var(--y);line-height:1.5">MIXING MAINNET &amp; TESTNET &mdash; DEPLOYING TO BOTH IN ONE GO. UNCHECK IF UNINTENDED.</div>`:'';})()}
       ${renderBtcPanel(c)}
       ${!val.ready?`<div style="margin-top:24px;font-size:10px;letter-spacing:1px;color:var(--y);text-align:center">${esc(val.reason)}</div>`:""}
@@ -8498,7 +8503,10 @@ QUANTUM     PQExecutor, hybrid, locked down`:""}</div><div class="sep"></div>`:"
 // ── ADMIN ─────────────────────────────────────────────────────────
 function renderAdmin(v,mob){
   if(!v)return'<div style="padding:80px 0;text-align:center;font-size:24px;font-weight:700">NO VAULT</div>';
-  const tab=S.adminTab,tc=S.nt!==v.threshold,ndSec=toSec(S.nd,S.ndUnit),dc=ndSec!==v.delay;
+  // A vault locked to PQExecutor opens on QUANTUM until a tab is chosen: the
+  // other tabs raise ordinary proposals, which only its executor could sign.
+  const pqLocked=pqLockedVault(v);
+  const tab=pqLocked&&!S.adminTabPicked&&S.adminTab==='POLICY'?'QUANTUM':S.adminTab,tc=S.nt!==v.threshold,ndSec=toSec(S.nd,S.ndUnit),dc=ndSec!==v.delay;
   // The name field's equivalent of tc and dc, and read the same way by the same
   // kind of button.
   const rn=renameState(v);
@@ -8513,9 +8521,9 @@ ${/* The same dot the dashboard strip carries. Admin was the one place in the ap
   <div class="vtabs"><div class="vtabs-inner" style="min-width:max-content">
     ${S.vaults.map((vt,i)=>`<button class="vtab${i===S.sel?" on":""}"${i===S.sel?' aria-current="true"':''} style="padding:${mob?"12px 14px":"14px 20px"}" onclick="selectVault(${i})"><span class="vtab-name" style="font-size:11px">${esc(vt.name)}${vaultDot(vaultWorkFlags(vt))}</span></button>`).join("")}
   </div></div>
-  <div class="admin-note">CHANGES REQUIRE MULTISIG APPROVAL</div>
+  <div class="admin-note">${pqLocked?"LOCKED DOWN TO PQEXECUTOR: EVERY CHANGE IS A POST-QUANTUM PROPOSAL IN QUANTUM (TARGET THE VAULT ITSELF FOR POLICY CHANGES)":"CHANGES REQUIRE MULTISIG APPROVAL"}</div>
   <div class="admin-tabs">
-    ${["POLICY","OWNERS","HISTORY",...(pqTestnet(S.chainId)?["QUANTUM"]:[])].map(t=>`<button class="admin-tab${tab===t?" on":""}"${tab===t?' aria-current="true"':''} onclick="S.adminTab='${t}';render()">${t}</button>`).join("")}
+    ${["POLICY","OWNERS","HISTORY",...(pqTestnet(S.chainId)?["QUANTUM"]:[])].map(t=>`<button class="admin-tab${tab===t?" on":""}"${tab===t?' aria-current="true"':''} onclick="S.adminTab='${t}';S.adminTabPicked=true;render()">${t}</button>`).join("")}
   </div>
   ${tab==="POLICY"?`
     <label class="lbl" for="admin-vault-name">VAULT NAME</label>
@@ -11133,6 +11141,26 @@ async function dbWriteMetadata(v, kind, subject, value) {
 // as an ordinary proposal. Keys read back from the database are re-verified
 // here against the on-chain owner list before they go anywhere near a proposal.
 const PQ_SCRIPTS = ['./hashsig.js', './slhdsa.min.js', './pqexecutor.js'];
+// PQExecutor's address per chain, for routing the screens without loading
+// pqexecutor.js first. It must equal PQExec.DEPLOYMENTS (a test pins the two);
+// everything that signs or submits still goes through PQExec.deployment().
+const PQ_EXECUTOR_BY_CHAIN = { 11155111: '0x00000000b6283e903fb49e8734609676d494c2ce' };
+// A vault locked down to PQExecutor: its executor, and its only owner. Such a
+// vault acts only through post-quantum proposals (Admin → QUANTUM).
+function pqLockedVault(v) {
+  const x = PQ_EXECUTOR_BY_CHAIN[S.chainId];
+  if (!v || !x || String(v.executor || '').toLowerCase() !== x) return false;
+  const owners = v.loadedOwners && v.loadedOwners.length ? v.loadedOwners : (v.owners || []).map(o => o.addr);
+  return owners.length === 1 && String(owners[0]).toLowerCase() === x;
+}
+// The dashboard's signature line for such a vault, from the executor's state
+// once the QUANTUM view has read it.
+function pqSigLabel(v) {
+  const st = S.pq && S.pq[String(v.address).toLowerCase()];
+  const s = st && st.op && st.op.state;
+  if (!s) return 'QUANTUM-SAFE';
+  return `${s.threshold}/${s.keys.length} PQ${s.ecdsaThreshold ? ` + ${s.ecdsaThreshold}/${s.ecdsaSigners.length} WALLET` : ''}`;
+}
 let _pqLoadPromise = null;
 function loadPQ() {
   if (window.PQExec && window.SlhDsa) return Promise.resolve();
@@ -11651,11 +11679,11 @@ function renderPQOperating(v, st, dep, locked) {
     <div class="row"><span>KEYS</span><span>${s.threshold} OF ${s.keys.length} POST-QUANTUM SIGNATURES${s.ecdsaThreshold ? ` + ${s.ecdsaThreshold} OF ${s.ecdsaSigners.length} WALLET SIGNATURES (HYBRID)` : ''}</span></div>
     <div class="row"><span>TIMELOCK</span><span>${s.delay ? fmtDelay(s.delay) : 'NONE'}</span></div>
     <div class="row"><span>YOU</span><span>${myIdx >= 0 ? 'KEY #' + myIdx + ' IN THIS BROWSER' : 'NO VAULT KEY IN THIS BROWSER'}${isHybridSigner ? ' · HYBRID SIGNER' : ''}</span></div>
-    ${you ? (myIdx >= 0 ? `<button class="btn btn-w" onclick="pqExportKey()">EXPORT KEY BACKUP</button>`
-      : `<div class="admin-note">SIGNING NEEDS YOUR POST-QUANTUM KEY IN THIS BROWSER. RESTORE IT FROM YOUR BACKUP FILE.</div><button class="btn btn-w" onclick="pqImportKey()">IMPORT KEY BACKUP</button>`) : ''}
+    ${you ? (myIdx >= 0 ? `<button class="btn btn-outline btn-w" onclick="pqExportKey()">EXPORT KEY BACKUP</button>`
+      : `<div class="admin-note">SIGNING NEEDS YOUR POST-QUANTUM KEY IN THIS BROWSER. RESTORE IT FROM YOUR BACKUP FILE.</div><button class="btn btn-outline btn-w" onclick="pqImportKey()">IMPORT KEY BACKUP</button>`) : ''}
     ${myIdx < 0 && you && pqMyKeyIndex(s, pqPendingKey(S.chainId, you)) >= 0 ? `<div class="admin-note">THIS VAULT LISTS THE PENDING KEY IN THIS BROWSER.</div><button class="btn btn-fill btn-w" onclick="doPQAdopt()">ADOPT KEY FOR THIS VAULT</button>` : ''}
     ${locked ? '' : `<div class="admin-note">THE EXECUTOR IS INSTALLED BUT THE VAULT IS NOT LOCKED DOWN: ITS CURRENT OWNERS CAN STILL ACT ALONE.</div><button class="btn btn-fill btn-w" onclick="doPQLock()">PROPOSE LOCK NOW</button>`}
-    ${pending.length ? `<div class="admin-note">${pending.length} ENTR${pending.length === 1 ? 'Y' : 'IES'} WAITING IN THE VAULT'S OWN QUEUE.</div><button class="btn btn-w" onclick="doPQCancelWalletEntries()">PROPOSE CANCELLING THEM</button>` : ''}`;
+    ${pending.length ? `<div class="admin-note">${pending.length} ENTR${pending.length === 1 ? 'Y' : 'IES'} WAITING IN THE VAULT'S OWN QUEUE.</div><button class="btn btn-outline btn-w" onclick="doPQCancelWalletEntries()">PROPOSE CANCELLING THEM</button>` : ''}`;
   const form = `<div class="sec"><span>NEW TRANSACTION</span><span class="line"></span></div>
     <input class="inp" id="pq-new-target" placeholder="0x... TARGET" aria-label="Target address" value="${esc(f.target || '')}" oninput="S.pqNew=Object.assign(S.pqNew||{},{target:this.value})">
     <input class="inp" id="pq-new-value" placeholder="AMOUNT IN ETH (0)" aria-label="Amount in ETH" value="${esc(f.value || '')}" oninput="S.pqNew=Object.assign(S.pqNew||{},{value:this.value})">
@@ -11675,12 +11703,12 @@ function renderPQOperating(v, st, dep, locked) {
     const clock = status === 'queued' && p.eta ? `<span data-pq-eta="${Number(p.eta)}">RELEASABLE IN ${fmtEta(Number(p.eta))}</span>` : '';
     let actions = '';
     if (status === 'open') {
-      if (myIdx >= 0 && !mineSigned) actions += `<button class="btn btn-w" onclick="doPQSign(${i})">SIGN</button>`;
+      if (myIdx >= 0 && !mineSigned) actions += `<button class="btn btn-outline btn-w" onclick="doPQSign(${i})">SIGN</button>`;
       if (p.bundle.ready) actions += `<button class="btn btn-fill btn-w" onclick="doPQSubmit(${i})">SUBMIT</button>`;
     } else if (status === 'ready') {
       actions += `<button class="btn btn-fill btn-w" onclick="doPQRelease(${i})">RELEASE</button>`;
     }
-    if ((status === 'queued' || status === 'ready') && myIdx >= 0) actions += `<button class="btn btn-w" onclick="doPQCancelEntry(${i})">PROPOSE CANCEL</button>`;
+    if ((status === 'queued' || status === 'ready') && myIdx >= 0) actions += `<button class="btn btn-outline btn-w" onclick="doPQCancelEntry(${i})">PROPOSE CANCEL</button>`;
     return `<div class="tx"><div class="row"><span>${what}</span><span>${PQ_STATUS[status] || esc(status)}</span></div>
       <div class="row"><span>${esc(r.description || '')}</span><span>${counts}</span></div>
       ${need || clock ? `<div class="row"><span></span><span>${clock || need}</span></div>` : ''}${actions}</div>`;
@@ -11712,9 +11740,9 @@ function renderPQ(v, mob) {
   }).join('');
   const youBlock = !you ? '<div class="admin-note">CONNECT AN OWNER WALLET TO CREATE YOUR KEY.</div>'
     : !mine ? `<button class="btn btn-fill btn-w" onclick="pqGenerateKey()">CREATE MY POST-QUANTUM KEY</button>
-       <button class="btn btn-w" onclick="pqImportKey()">IMPORT KEY BACKUP</button>`
+       <button class="btn btn-outline btn-w" onclick="pqImportKey()">IMPORT KEY BACKUP</button>`
     : `<div class="admin-note">YOUR KEY IS STORED IN THIS BROWSER${mineRegistered ? ' AND REGISTERED' : ''}.</div>
-       <button class="btn btn-w" onclick="pqExportKey()">EXPORT BACKUP</button>
+       <button class="btn btn-outline btn-w" onclick="pqExportKey()">EXPORT BACKUP</button>
        ${mineRegistered ? '' : `<button class="btn btn-fill btn-w" onclick="doRegisterPQKey()">REGISTER MY KEY</button>`}`;
   const canPropose = !installed && missing.length === 0;
   return `${intro}
