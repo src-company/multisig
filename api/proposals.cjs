@@ -35,6 +35,13 @@ const ACTION_TYPES = { Action: [
 ] };
 // Proving an address in order to READ. A fourth primary type, unrelated to any
 // vault, so a session signature cannot be presented as an operation on one.
+// An owner's claim that a hash-based public key is theirs, for PQExecutor. A
+// fourth primary type under the vault's own domain, so it cannot be presented
+// as a transaction, a rename or an action, nor any of those as it.
+const PQ_KEY_TYPES = { PQKey: [
+  { name: 'vault', type: 'address' }, { name: 'verifier', type: 'address' },
+  { name: 'publicKey', type: 'bytes' }, { name: 'issuedAt', type: 'uint64' },
+] };
 const SESSION_TYPES = { Session: [
   { name: 'address', type: 'address' }, { name: 'issuedAt', type: 'uint64' },
 ] };
@@ -191,6 +198,45 @@ async function verifyMetadata(input, { getWallet, readOwner }, now = Date.now())
   return input.kind === 'name'
     ? { fn: 'set_wallet_name', args: { p_wallet_id: input.wallet_id, p_name: input.value } }
     : { fn: 'set_owner_label', args: { p_wallet_id: input.wallet_id, p_address: subject.toLowerCase(), p_label: input.value } };
+}
+
+// An owner publishing the hash-based public key they will sign with under
+// PQExecutor. The signer is recovered from a PQKey attestation and must be a
+// current on-chain owner; the row is keyed to that recovered owner, never to a
+// supplied one, so nobody can register a key in an owner's name. Clients
+// re-verify the stored attestation before using the key, so this is admission
+// control, not the boundary.
+async function verifyPQKey(input, { getWallet, readOwner }, now = Date.now()) {
+  check(input && typeof input === 'object' && !Array.isArray(input), 'Expected a key registration');
+  check(typeof input.wallet_id === 'string' && /^[0-9a-f-]{36}$/i.test(input.wallet_id), 'Invalid wallet id');
+  check(typeof input.verifier === 'string' && /^0x[0-9a-f]{40}$/i.test(input.verifier), 'Invalid verifier address');
+  check(typeof input.public_key === 'string' && /^0x([0-9a-f]{2}){1,256}$/i.test(input.public_key), 'Invalid public key');
+  check(typeof input.signature === 'string' && /^0x[0-9a-f]{130}$/i.test(input.signature), 'An owner signature is required');
+  check(/(1b|1c)$/i.test(input.signature), 'Noncanonical signature');
+  check(Number.isInteger(input.issued_at) && input.issued_at > 0, 'Invalid issue time');
+  check(Math.abs(Math.floor(now / 1000) - input.issued_at) <= META_WINDOW_SECONDS, 'Signature has expired');
+
+  const wallet = await getWallet(input.wallet_id);
+  check(wallet && /^0x[0-9a-f]{40}$/i.test(wallet.address), 'Wallet does not match');
+  const vault = wallet.address.toLowerCase();
+  const verifier = input.verifier.toLowerCase();
+  const publicKey = input.public_key.toLowerCase();
+  const hash = ethers.TypedDataEncoder.hash(
+    { name: 'Multisig', version: '1', chainId: wallet.chain_id, verifyingContract: vault },
+    PQ_KEY_TYPES,
+    { vault, verifier, publicKey, issuedAt: input.issued_at },
+  );
+  let signer;
+  try { signer = ethers.recoverAddress(hash, input.signature); } catch (_) {}
+  check(signer, 'Signature could not be recovered');
+  signer = signer.toLowerCase();
+  if (!await readOwner(wallet.chain_id, vault, signer)) {
+    throw new RequestError(403, 'Signer is not a current on-chain owner');
+  }
+  return { fn: 'put_pq_key', args: {
+    p_wallet_id: input.wallet_id, p_owner: signer, p_verifier: verifier, p_public_key: publicKey,
+    p_issued_at: input.issued_at, p_attestation: input.signature.toLowerCase(),
+  } };
 }
 
 // Retracting one's own signature from a live proposal. The signer is recovered,
@@ -924,7 +970,7 @@ function createHandler(deps, allowedOrigins = []) {
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     }
     if (req.url === '/health' && req.method === 'GET') { res.writeHead(200); res.end('ok'); return; }
-    if (!['/proposals', '/metadata', '/action', '/signature', '/reconcile', '/register', '/confirm', '/session', '/handle', '/btc-proposal', '/btc-vault', '/btc-vaults', '/btc-note-key', '/btc-tac-send'].includes(req.url)) { res.writeHead(404); res.end(); return; }
+    if (!['/proposals', '/metadata', '/pq-key', '/action', '/signature', '/reconcile', '/register', '/confirm', '/session', '/handle', '/btc-proposal', '/btc-vault', '/btc-vaults', '/btc-note-key', '/btc-tac-send'].includes(req.url)) { res.writeHead(404); res.end(); return; }
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
     if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
     const caller = callerOf(req);
@@ -943,6 +989,12 @@ function createHandler(deps, allowedOrigins = []) {
       let input;
       try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
       catch (_) { throw new RequestError(400, 'Invalid JSON'); }
+      if (req.url === '/pq-key') {
+        await deps.saveMetadata(await verifyPQKey(input, deps));
+        res.writeHead(204);
+        res.end();
+        return;
+      }
       if (req.url === '/metadata') {
         await deps.saveMetadata(await verifyMetadata(input, deps));
         res.writeHead(204);
@@ -1060,4 +1112,4 @@ if (require.main === module) {
   server.listen(Number(PORT), '0.0.0.0');
 }
 
-module.exports = { saveTacSend, saveNoteKey, saveBitcoinVault, btcOwner, admitBitcoinProposal, verifyHandle, verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, ethers, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface };
+module.exports = { verifyPQKey, PQ_KEY_TYPES, saveTacSend, saveNoteKey, saveBitcoinVault, btcOwner, admitBitcoinProposal, verifyHandle, verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, ethers, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface };

@@ -304,6 +304,102 @@
     };
   }
 
+  // ── deployments ───────────────────────────────────────────────────────
+  // CreateX CREATE3 addresses (script/DeployPQ.s.sol): deterministic from the
+  // deployer and salt, the same on every chain, so they are known before
+  // deployment. The interface offers post-quantum features on a chain only
+  // when the executor here has code there; until then this is inert.
+  // `executor` is filled in with the mined vanity salt's address at deploy.
+  const DEPLOYMENTS = {
+    11155111: {
+      executor: null,
+      verifiers: {
+        slhdsa: '0x5Ce3A739757323aF403Be00E0C574b9ecABcCD42',
+        wots: '0xFf4d11415B8040F965a70EDe921F50E3374640d5',
+        targetsum: '0xb0136049cEA46bD07333feeDC5a2f116cc5a4Cd4',
+      },
+    },
+  };
+
+  /** The deployment for a chain, or null if post-quantum isn't offered there. */
+  function deployment(chainId) {
+    const d = DEPLOYMENTS[Number(chainId)];
+    return d && d.executor ? d : null;
+  }
+
+  // ── key registry ──────────────────────────────────────────────────────
+  // Owners publish the hash-based public key they will use (db pq_keys),
+  // each with an EIP-712 PQKey attestation signed by their wallet over the
+  // vault's own domain. The service checks it on the way in; this file checks
+  // it again on the way out, because a key put into an upgrade on the
+  // database's word could be an attacker's.
+
+  const PQ_KEY_TYPES = { PQKey: [
+    { name: 'vault', type: 'address' }, { name: 'verifier', type: 'address' },
+    { name: 'publicKey', type: 'bytes' }, { name: 'issuedAt', type: 'uint64' },
+  ] };
+
+  /** Typed data an owner signs to register a key: { domain, types, primaryType, message }. */
+  function keyAttestationTypedData(p) {
+    const vault = String(p.wallet).toLowerCase();
+    return {
+      domain: { name: 'Multisig', version: '1', chainId: Number(p.chainId), verifyingContract: vault },
+      types: PQ_KEY_TYPES,
+      primaryType: 'PQKey',
+      message: { vault, verifier: String(p.verifier).toLowerCase(), publicKey: String(p.publicKey).toLowerCase(), issuedAt: p.issuedAt },
+    };
+  }
+
+  /**
+   * Checks one registry row: the attestation recovers to the row's owner, that
+   * owner is one of `owners` (read from chain, not the database), and the
+   * verifier is one this chain's deployment lists. Returns false, never throws.
+   */
+  function verifyKeyAttestation(row, ctx) {
+    try {
+      const allowed = Object.values(ctx.verifiers || {}).map((a) => String(a).toLowerCase());
+      const owner = String(row.owner).toLowerCase();
+      if (!ctx.owners.some((o) => String(o).toLowerCase() === owner)) return false;
+      if (!allowed.includes(String(row.verifier).toLowerCase())) return false;
+      const t = keyAttestationTypedData({
+        chainId: ctx.chainId, wallet: ctx.wallet, verifier: row.verifier, publicKey: row.public_key, issuedAt: Number(row.issued_at),
+      });
+      const signer = ethers().verifyTypedData(t.domain, t.types, t.message, row.attestation);
+      return signer.toLowerCase() === owner;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /**
+   * The upgrade a wallet's owners can propose once each has registered a key.
+   * Every row is re-verified; it refuses unless EVERY current owner has a valid
+   * key, so nobody is silently left out of the post-quantum key set. The
+   * post-quantum threshold and the hybrid ECDSA set default to the wallet's own
+   * threshold and owners. Returns { plan, keys, missing } — plan is null while
+   * any owner is missing.
+   */
+  function upgradeFromRegistry(p) {
+    const d = p.deployment;
+    if (!d) throw new Error('PQExec: post-quantum is not offered on this chain');
+    const ctx = { chainId: p.chainId, wallet: p.wallet, owners: p.owners, verifiers: d.verifiers };
+    const byOwner = {};
+    for (const row of p.rows || []) {
+      if (verifyKeyAttestation(row, ctx)) byOwner[String(row.owner).toLowerCase()] = row;
+    }
+    const missing = p.owners.filter((o) => !byOwner[String(o).toLowerCase()]);
+    if (missing.length) return { plan: null, keys: [], missing };
+    const keys = p.owners.map((o) => {
+      const r = byOwner[String(o).toLowerCase()];
+      return { verifier: r.verifier, publicKey: r.public_key, owner: String(o).toLowerCase() };
+    });
+    const plan = safeDefaultUpgrade({
+      wallet: p.wallet, executor: d.executor, owners: p.owners, walletThreshold: p.walletThreshold,
+      keys, threshold: Math.min(p.walletThreshold, MAX_THRESHOLD), pending: p.pending || [],
+    });
+    return { plan, keys: plan.keys, missing: [] };
+  }
+
   root.PQExec = {
     ABI, WALLET_ABI, FACTORY_ABI, MAX_KEYS, MAX_THRESHOLD,
     keyId, sortKeys, bundle, configureData,
@@ -314,5 +410,6 @@
     cancelWalletDigest: (p) => hashTyped(cancelWalletTypedData(p)),
     packEcdsa: (entries) => root.HashSig.packEcdsa(entries),
     safeDefaultNewWallet, safeDefaultUpgrade, walletSalt,
+    DEPLOYMENTS, deployment, PQ_KEY_TYPES, keyAttestationTypedData, verifyKeyAttestation, upgradeFromRegistry,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

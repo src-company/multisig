@@ -1483,12 +1483,12 @@ BEGIN
           'signed_add_signature', 'signed_remove_signature',
           'cancel_tx', 'prune_tx', 'reconcile_tx',
           'mark_executed', 'mark_queued', 'confirm_queued', 'confirm_executed',
-          'register_wallet')
+          'register_wallet', 'put_pq_key')
         AND has_function_privilege('anon', p.oid, 'EXECUTE'));
   EXCEPTION WHEN others THEN writes_ok := false;
   END;
   RETURN jsonb_build_object(
-    'schema_version', 20260909,
+    'schema_version', 20261130,
     'roles_applied', roles_ok,
     'writes_verified', writes_ok,
     'conflict_indexes', conflict_ok);
@@ -2109,3 +2109,50 @@ RETURNS TABLE (descriptor text, confirmed boolean, at bigint, sig text) AS $$
   ORDER BY v.confirmed DESC, v.created_at DESC LIMIT 200;
 $$ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp;
 
+
+-- ── POST-QUANTUM KEYS ───────────────────────────────────────
+-- The hash-based public key each owner will use under PQExecutor, published so
+-- co-owners can assemble the upgrade that installs it. A key is only as good as
+-- the claim that it is the owner's, so every row carries the owner's own EIP-712
+-- `PQKey` attestation over the vault's domain: the service admits a row only
+-- after recovering the signer and checking isOwner() on chain, and every client
+-- re-verifies the attestation before it puts a key into a proposal. Nothing here
+-- is believed on the database's word; a row can be stale but cannot substitute
+-- an attacker's key for an owner's.
+CREATE TABLE IF NOT EXISTS pq_keys (
+  wallet_id   uuid NOT NULL REFERENCES wallets ON DELETE CASCADE,
+  owner       text NOT NULL CHECK (owner ~ '^0x[0-9a-f]{40}$'),
+  verifier    text NOT NULL CHECK (verifier ~ '^0x[0-9a-f]{40}$'),
+  public_key  text NOT NULL CHECK (public_key ~ '^0x([0-9a-f]{2}){1,256}$'),
+  issued_at   bigint NOT NULL,
+  attestation text NOT NULL CHECK (attestation ~ '^0x[0-9a-f]{130}$'),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (wallet_id, owner)
+);
+ALTER TABLE pq_keys ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS pq_keys_read ON pq_keys;
+CREATE POLICY pq_keys_read ON pq_keys FOR SELECT USING (true);
+
+CREATE OR REPLACE FUNCTION put_pq_key(
+  p_wallet_id uuid, p_owner text, p_verifier text, p_public_key text,
+  p_issued_at bigint, p_attestation text
+) RETURNS void AS $$
+BEGIN
+  IF coalesce(nullif(current_setting('request.jwt.claims', true), '')::jsonb->>'role', '') <> 'metadata_writer' THEN
+    RAISE EXCEPTION 'A verified owner signature is required' USING ERRCODE = '42501';
+  END IF;
+  -- Keyed on the owner, as put_btc_handle: only the service calls this.
+  PERFORM rate_gate('pq_key:' || p_owner, 30, interval '1 minute');
+  -- Only a newer attestation replaces an older one, so an owner's earlier key
+  -- cannot be posted back over the one they replaced it with.
+  INSERT INTO pq_keys (wallet_id, owner, verifier, public_key, issued_at, attestation)
+  VALUES (p_wallet_id, p_owner, p_verifier, p_public_key, p_issued_at, p_attestation)
+  ON CONFLICT (wallet_id, owner) DO UPDATE SET
+    verifier = EXCLUDED.verifier, public_key = EXCLUDED.public_key,
+    issued_at = EXCLUDED.issued_at, attestation = EXCLUDED.attestation, updated_at = now()
+  WHERE EXCLUDED.issued_at > pq_keys.issued_at;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'A newer key is already registered for this owner' USING ERRCODE = '23505';
+  END IF;
+END;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp;

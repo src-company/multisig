@@ -13,7 +13,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
-const { webcrypto } = require('node:crypto');
+const { webcrypto, createECDH } = require('node:crypto');
 
 const ROOT = path.join(__dirname, '..');
 const FIXTURE = path.join(__dirname, 'fixtures', 'pqexec-plans.json');
@@ -113,6 +113,77 @@ test('new-wallet salt is bound to the caller, random below', () => {
   assert.notStrictEqual(a, b);
   assert.strictEqual(PQExec.walletSalt({ salt: 7 }), 7);
   assert.throws(() => PQExec.walletSalt({}), /caller/);
+});
+
+// ── key registry ─────────────────────────────────────────────────────────
+// Test-only secp256k1 signer (fixed k = 2), as in test/proposals.test.js.
+// NEVER use for a real key.
+const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const hex64 = (x) => x.toString(16).padStart(64, '0');
+function pub(key) { const c = createECDH('secp256k1'); c.setPrivateKey(Buffer.from(hex64(key), 'hex')); return c.getPublicKey(); }
+function addr(key) { return '0x' + ethers.keccak256('0x' + pub(key).subarray(1).toString('hex')).slice(-40); }
+function ecsign(hash, key) {
+  const point = pub(2n);
+  const r = BigInt('0x' + point.subarray(1, 33).toString('hex')) % N;
+  let s = ((BigInt(hash) + r * key) * ((N + 1n) / 2n)) % N;
+  let parity = point[64] & 1;
+  if (s > N / 2n) { s = N - s; parity ^= 1; }
+  return '0x' + hex64(r) + hex64(s) + (27 + parity).toString(16);
+}
+
+const DEP = { executor: A(0xe0), verifiers: { slhdsa: A(0x5d), wots: A(0x77), targetsum: A(0x75) } };
+const WALLET = A(0xb0);
+const OWNER_KEYS = [1n, 3n];
+const OWNERS = OWNER_KEYS.map(addr);
+
+function row(ownerKey, overrides = {}, signerKey = ownerKey) {
+  const r = { owner: addr(ownerKey).toLowerCase(), verifier: DEP.verifiers.slhdsa, public_key: '0x' + ownerKey.toString(16).padStart(2, '0').repeat(32),
+    issued_at: 1900000000, ...overrides };
+  const t = PQExec.keyAttestationTypedData({ chainId: 11155111, wallet: WALLET, verifier: r.verifier, publicKey: r.public_key, issuedAt: r.issued_at });
+  r.attestation = ecsign(ethers.TypedDataEncoder.hash(t.domain, t.types, t.message), signerKey);
+  return r;
+}
+const CTX = { chainId: 11155111, wallet: WALLET, owners: OWNERS, verifiers: DEP.verifiers };
+
+test('key attestations verify only for the owner, the vault, the key and a listed verifier', () => {
+  assert.strictEqual(PQExec.verifyKeyAttestation(row(1n), CTX), true);
+  // An attestation the owner never signed (signed by another owner, claimed for this one).
+  assert.strictEqual(PQExec.verifyKeyAttestation(row(1n, {}, 3n), CTX), false);
+  // A non-owner registering their own key.
+  assert.strictEqual(PQExec.verifyKeyAttestation(row(5n), CTX), false);
+  // A verifier the deployment does not list.
+  assert.strictEqual(PQExec.verifyKeyAttestation(row(1n, { verifier: A(0x99) }), CTX), false);
+  // The key swapped after signing.
+  assert.strictEqual(PQExec.verifyKeyAttestation({ ...row(1n), public_key: '0x' + 'ee'.repeat(32) }, CTX), false);
+  // Another vault's attestation.
+  assert.strictEqual(PQExec.verifyKeyAttestation(row(1n), { ...CTX, wallet: A(0xb1) }), false);
+  // Garbage never throws.
+  assert.strictEqual(PQExec.verifyKeyAttestation({ owner: 'x' }, CTX), false);
+});
+
+test('the upgrade waits for every owner and uses only verified keys', () => {
+  const base = { chainId: 11155111, wallet: WALLET, owners: OWNERS, walletThreshold: 2, deployment: DEP };
+  const one = PQExec.upgradeFromRegistry({ ...base, rows: [row(1n)] });
+  assert.strictEqual(one.plan, null);
+  assert.deepStrictEqual(plain(one.missing), [OWNERS[1]]);
+  // A forged row for the missing owner does not count.
+  const forged = PQExec.upgradeFromRegistry({ ...base, rows: [row(1n), row(3n, {}, 1n)] });
+  assert.strictEqual(forged.plan, null);
+  // Everyone registered: the plan is exactly the safe-default upgrade with those keys.
+  const ok = PQExec.upgradeFromRegistry({ ...base, rows: [row(1n), row(3n)] });
+  assert.ok(ok.plan);
+  const expected = PQExec.safeDefaultUpgrade({
+    wallet: WALLET, executor: DEP.executor, owners: OWNERS, walletThreshold: 2, threshold: 2,
+    keys: OWNER_KEYS.map((k) => ({ verifier: DEP.verifiers.slhdsa, publicKey: row(k).public_key })), pending: [],
+  });
+  assert.strictEqual(ok.plan.data, expected.data);
+  assert.throws(() => PQExec.upgradeFromRegistry({ ...base, deployment: null, rows: [] }), /not offered/);
+});
+
+test('post-quantum is inert on a chain until its executor is configured', () => {
+  assert.strictEqual(PQExec.deployment(11155111), null);
+  assert.strictEqual(PQExec.deployment(1), null);
+  assert.ok(PQExec.DEPLOYMENTS[11155111].verifiers.slhdsa);
 });
 
 function buildPlans() {

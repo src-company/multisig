@@ -314,3 +314,43 @@ When `delay > 0`, an INSTANT EXECUTION toggle enables the fast path at deploy ti
 which routes the deployment through
 [`createWithCalls()`](../protocol/deployment.md#deploying-with-module-setup) to call
 `enableForward(true)` on the `TimelockExecutor` as a post-init step.
+
+## Post-quantum (experimental, testnets)
+
+On testnets, Admin has a **QUANTUM** tab for moving a vault to
+[`PQExecutor`](../protocol/modules.md#pqexecutor), the hash-based (post-quantum)
+executor. The tab loads its scripts only when opened (`hashsig.js`, the
+vendored SLH-DSA bundle and `pqexecutor.js`). It does nothing on a chain until
+`PQExecutor` is deployed there and listed in `pqexecutor.js`.
+
+The flow, in this first phase:
+
+1. **Each owner creates a key.** **CREATE MY POST-QUANTUM KEY** generates a
+   stateless SLH-DSA (FIPS 205) key in this browser, stored per chain, vault
+   and owner. Because the scheme is stateless, a copy is a backup, not a
+   hazard: **EXPORT BACKUP** saves it as a file. The app never overwrites a
+   stored key.
+2. **Each owner registers it.** **REGISTER MY KEY** signs a `PQKey`
+   attestation with the owner's wallet, binding vault, verifier, public key
+   and time. The proposals service admits it only after recovering the signer
+   and checking `isOwner()` on chain.
+3. **Anyone proposes the upgrade.** Once every current owner has a key whose
+   attestation verifies against the vault's **on-chain** owner list, **PROPOSE
+   POST-QUANTUM UPGRADE** raises one ordinary proposal. It is signed, queued
+   and executed like any other. In one batch it:
+   - configures the executor in hybrid mode, so every later action needs both
+     the owners' post-quantum keys and their current wallets;
+   - installs it;
+   - locks the vault down (`lockSelf`, which reads the live owner list);
+   - cancels whatever is pending in the vault's own queue.
+
+Keys read back from the database are re-verified in the browser before they
+go into a proposal, so a stored row cannot substitute anyone's key for an
+owner's.
+
+**Not yet:** operating a vault after the upgrade (post-quantum proposals,
+signatures and submission through the executor), and creating a new vault
+with post-quantum keys from the start. Until those land, the upgrade should
+not be executed on a vault you need to use from this interface. Under the
+interim plan the feature is not switched on anywhere: no deployment is listed.
+

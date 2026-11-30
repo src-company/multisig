@@ -8476,7 +8476,7 @@ ${/* The same dot the dashboard strip carries. Admin was the one place in the ap
   </div></div>
   <div class="admin-note">CHANGES REQUIRE MULTISIG APPROVAL</div>
   <div class="admin-tabs">
-    ${["POLICY","OWNERS","HISTORY"].map(t=>`<button class="admin-tab${tab===t?" on":""}"${tab===t?' aria-current="true"':''} onclick="S.adminTab='${t}';render()">${t}</button>`).join("")}
+    ${["POLICY","OWNERS","HISTORY",...(pqTestnet(S.chainId)?["QUANTUM"]:[])].map(t=>`<button class="admin-tab${tab===t?" on":""}"${tab===t?' aria-current="true"':''} onclick="S.adminTab='${t}';render()">${t}</button>`).join("")}
   </div>
   ${tab==="POLICY"?`
     <label class="lbl" for="admin-vault-name">VAULT NAME</label>
@@ -8541,7 +8541,7 @@ ${/* Stated for whatever is currently picked, changed or not — the same rule t
         <button class="btn ${v.fastPath?"btn-fill":"btn-outline"}" style="font-size:10px;padding:0 20px" aria-pressed="${!!v.fastPath}" onclick="doAdminPropose('enableForward')">${v.fastPath?"PROPOSE DISABLE":"PROPOSE ENABLE"}</button>
       </div>`:""}
     </div>
-  `:tab==="OWNERS"?`<div>
+  `:tab==="QUANTUM"&&pqTestnet(S.chainId)?renderPQ(v,mob):tab==="OWNERS"?`<div>
     ${(()=>{const pc=pendingPolicyChanges(v);return pc.length?`<div class="policy-warn">${pc.length} OWNER/THRESHOLD CHANGE${pc.length>1?"S":""} PENDING (#${pc.map(p=>p.nonce).join(", #")}) &middot; changes execute in order, so a new one here may need re-creating if the owner set shifts first</div>`:''})()}
 ${/* Two columns, and until now nothing said the right one was editable. Every
        input in this app is a bare bottom rule, which reads as a field when it is
@@ -11077,6 +11077,223 @@ async function dbWriteMetadata(v, kind, subject, value) {
     if(!res.ok) { console.error('DB metadata:', res.status); return false; }
     return true;
   } catch(e) { console.error('DB metadata:', e); return false; }
+}
+
+// ── POST-QUANTUM (PQExecutor) ─────────────────────────────────────
+// Experimental and testnet-only. The QUANTUM admin tab is offered on testnets,
+// and loads the post-quantum scripts (hashsig.js, the vendored SLH-DSA bundle,
+// pqexecutor.js) only when opened. Whether anything is actually offered is
+// decided by pqexecutor.js's deployment table: until PQExecutor is deployed on
+// a chain, the tab says so and does nothing else.
+//
+// Phase one is the KEY REGISTRY and the UPGRADE PROPOSAL. Each owner generates
+// a stateless SLH-DSA (FIPS 205) key in this browser and registers its public
+// half with a PQKey attestation signed by their wallet; once every owner has a
+// verified key, anyone can propose the safe-default upgrade (configure the
+// executor, install it, lock the wallet down, cancel pending wallet entries)
+// as an ordinary proposal. Keys read back from the database are re-verified
+// here against the on-chain owner list before they go anywhere near a proposal.
+const PQ_SCRIPTS = ['./hashsig.js', './slhdsa.min.js', './pqexecutor.js'];
+let _pqLoadPromise = null;
+function loadPQ() {
+  if (window.PQExec && window.SlhDsa) return Promise.resolve();
+  if (_pqLoadPromise) return _pqLoadPromise;
+  _pqLoadPromise = PQ_SCRIPTS.reduce((chain, src) => chain.then(() => new Promise((resolve, reject) => {
+    const el = document.createElement('script');
+    el.src = src;
+    el.async = false;
+    el.onload = () => resolve();
+    el.onerror = () => reject(new Error('Could not load ' + src));
+    document.head.appendChild(el);
+  })), Promise.resolve()).catch(e => { _pqLoadPromise = null; throw e; });
+  return _pqLoadPromise;
+}
+
+function pqTestnet(chainId) {
+  const n = NETS.find(x => x.id === Number(chainId));
+  return !!(n && n.test);
+}
+
+// Where this browser keeps an owner's post-quantum key for a vault. SLH-DSA is
+// stateless — a key can sign any number of times — so a copy is a backup, not
+// a hazard, unlike the one-time keys of the stateful schemes.
+function pqKeySlot(chainId, vault, owner) {
+  return 'ms_pq_' + Number(chainId) + '_' + String(vault).toLowerCase() + '_' + String(owner).toLowerCase();
+}
+function pqLocalKey(chainId, vault, owner) {
+  try {
+    const k = JSON.parse(lsGet(pqKeySlot(chainId, vault, owner)) || 'null');
+    return k && typeof k.publicKey === 'string' && typeof k.secretKey === 'string' ? k : null;
+  } catch (e) { return null; }
+}
+
+// Registry rows for a vault, re-verified against the vault's on-chain owners
+// and this chain's verifiers. Returns { rows, byOwner } with only valid rows.
+function pqVerifiedRows(rows, chainId, vault, owners, dep) {
+  const ctx = { chainId, wallet: vault, owners, verifiers: dep.verifiers };
+  const ok = (rows || []).filter(r => window.PQExec.verifyKeyAttestation(r, ctx));
+  const byOwner = {};
+  for (const r of ok) byOwner[String(r.owner).toLowerCase()] = r;
+  return { rows: ok, byOwner };
+}
+
+async function pqRefresh(v) {
+  const key = v.address.toLowerCase();
+  S.pq = S.pq || {};
+  S.pq[key] = { ...(S.pq[key] || {}), loading: true, error: null };
+  render();
+  try {
+    await loadPQ();
+    const dep = window.PQExec.deployment(S.chainId);
+    let rows = [];
+    if (dep && v.dbId) {
+      const { data, error } = await sb.from('pq_keys')
+        .select('owner,verifier,public_key,issued_at,attestation').eq('wallet_id', v.dbId);
+      if (error) throw new Error(dbError('PQ KEYS', error));
+      rows = data || [];
+    }
+    S.pq[key] = { loading: false, error: null, dep, rows };
+  } catch (e) {
+    S.pq[key] = { loading: false, error: e.message || String(e), rows: [] };
+  }
+  render();
+}
+
+function pqGenerateKey() {
+  const v = S.vaults[S.sel];
+  const you = getYou();
+  if (!v || !you || !window.SlhDsa || !window.HashSig) return;
+  // Never overwrite: a stored key may be the registered one, and losing it
+  // would leave this owner unable to sign once the vault is locked down.
+  if (pqLocalKey(S.chainId, v.address, you)) { flash('A POST-QUANTUM KEY IS ALREADY STORED FOR THIS VAULT IN THIS BROWSER'); return; }
+  const kp = window.SlhDsa.keygen();
+  lsSet(pqKeySlot(S.chainId, v.address, you), JSON.stringify({
+    scheme: 'slhdsa-sha2-128s',
+    publicKey: window.HashSig.toHex(kp.publicKey),
+    secretKey: window.HashSig.toHex(kp.secretKey),
+    createdAt: Math.floor(Date.now() / 1000),
+  }));
+  flash('POST-QUANTUM KEY CREATED IN THIS BROWSER — EXPORT A BACKUP, THEN REGISTER IT', 6000);
+  render();
+}
+
+function pqExportKey() {
+  const v = S.vaults[S.sel];
+  const you = getYou();
+  const k = v && you && pqLocalKey(S.chainId, v.address, you);
+  if (!k) return;
+  const blob = new Blob([JSON.stringify({ vault: v.address, chainId: S.chainId, owner: you, ...k }, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'pq-key-' + v.address.slice(0, 10) + '-' + you.slice(0, 10) + '.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function prodRegisterPQKey() {
+  const w = requireSigner(); if (!w) return;
+  const v = S.vaults[S.sel];
+  if (!v || !requireVaultRecord(v) || !requireOwner(v, w.addr)) return;
+  await loadPQ();
+  const dep = window.PQExec.deployment(S.chainId);
+  const k = pqLocalKey(S.chainId, v.address, w.addr);
+  if (!dep || !k) { flash('CREATE A KEY FIRST'); return; }
+  const issuedAt = Math.floor(Date.now() / 1000);
+  const t = window.PQExec.keyAttestationTypedData({ chainId: S.chainId, wallet: v.address, verifier: dep.verifiers.slhdsa, publicKey: k.publicKey, issuedAt });
+  let sig;
+  try { sig = normalizeSigV(await w.signer.signTypedData(t.domain, t.types, t.message)); }
+  catch (e) { flash(e.shortMessage || e.message || 'SIGNING CANCELLED'); return; }
+  const res = await pgFetch('pq-key', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wallet_id: v.dbId, verifier: t.message.verifier, public_key: t.message.publicKey, issued_at: issuedAt, signature: sig }),
+  }, PROPOSAL_API_URL);
+  if (!res.ok) { flash('KEY REGISTRATION REFUSED (' + res.status + ')'); return; }
+  flash('POST-QUANTUM KEY REGISTERED');
+  await pqRefresh(v);
+}
+const doRegisterPQKey = guardSubmit(prodRegisterPQKey);
+
+// Entries the vault's own timelock holds right now: the upgrade cancels them,
+// because executeQueued does not re-check signatures and they would otherwise
+// still run after lockdown.
+function pqPendingWalletEntries(v) {
+  return (v.queue || []).filter(t => t.eta && t.txHash).map(t => t.txHash);
+}
+
+async function prodProposePQUpgrade() {
+  const w = requireSigner(); if (!w) return;
+  const v = S.vaults[S.sel];
+  if (!v || !requireVaultRecord(v) || !requireOwner(v, w.addr)) return;
+  await loadPQ();
+  const dep = window.PQExec.deployment(S.chainId);
+  const st = S.pq && S.pq[v.address.toLowerCase()];
+  if (!dep || !st) { flash('POST-QUANTUM IS NOT AVAILABLE ON THIS CHAIN'); return; }
+  const owners = v.loadedOwners && v.loadedOwners.length ? v.loadedOwners : v.owners.map(o => o.addr);
+  let r;
+  try {
+    r = window.PQExec.upgradeFromRegistry({
+      chainId: S.chainId, wallet: v.address, owners, walletThreshold: Number(v.threshold),
+      rows: st.rows, deployment: dep, pending: pqPendingWalletEntries(v),
+    });
+  } catch (e) { flash(e.message || 'COULD NOT BUILD THE UPGRADE'); return; }
+  if (!r.plan) { flash('WAITING FOR ' + r.missing.length + ' OWNER KEY' + (r.missing.length === 1 ? '' : 'S')); return; }
+  if (calldataTooBig(r.plan.data)) { flash('UPGRADE BATCH TOO LARGE'); return; }
+  try {
+    const target = v.address;
+    const domain = { ...EIP712_DOMAIN, chainId: S.chainId, verifyingContract: v.address };
+    const nonce = await freshNonce(v);
+    const msg = { target, value: 0n, data: r.plan.data, nonce };
+    const sig = normalizeSigV(await w.signer.signTypedData(domain, EIP712_TYPES, msg));
+    const txHash = ethers.TypedDataEncoder.hash(domain, EIP712_TYPES, msg);
+    const desc = 'POST-QUANTUM UPGRADE: install PQExecutor (hybrid), lock down';
+    await dbProposeTx(v.dbId, nonce, target, '0', r.plan.data, txHash, v.threshold, w.addr, desc, sig);
+    flash('PROPOSED: POST-QUANTUM UPGRADE');
+    await reloadQueue(S.sel);
+  } catch (e) {
+    console.error(e);
+    flash(e.shortMessage || e.message || 'FAILED');
+  }
+}
+const doProposePQUpgrade = guardSubmit(prodProposePQUpgrade);
+
+function renderPQ(v, mob) {
+  const key = v.address.toLowerCase();
+  const st = (S.pq || {})[key];
+  if (!st) { setTimeout(() => pqRefresh(v), 0); return '<div class="admin-note">LOADING POST-QUANTUM…</div>'; }
+  if (st.loading) return '<div class="admin-note">LOADING POST-QUANTUM…</div>';
+  if (st.error) return `<div class="admin-note">POST-QUANTUM UNAVAILABLE: ${esc(st.error)}</div>`;
+  const dep = st.dep;
+  const intro = '<div class="admin-note">EXPERIMENTAL · TESTNET ONLY · HASH-BASED (POST-QUANTUM) SIGNING THROUGH PQEXECUTOR</div>';
+  if (!dep) return intro + '<div class="admin-note">PQEXECUTOR IS NOT DEPLOYED ON THIS CHAIN YET.</div>';
+  const you = getYou();
+  const owners = v.loadedOwners && v.loadedOwners.length ? v.loadedOwners : v.owners.map(o => o.addr);
+  const installed = String(v.executor || '').toLowerCase() === String(dep.executor).toLowerCase();
+  const locked = installed && owners.length === 1 && String(owners[0]).toLowerCase() === String(dep.executor).toLowerCase();
+  if (locked) return intro + '<div class="admin-note">THIS VAULT IS LOCKED DOWN UNDER PQEXECUTOR. OPERATING IT FROM THIS INTERFACE IS COMING NEXT.</div>';
+  const { byOwner } = pqVerifiedRows(st.rows, S.chainId, v.address, owners, dep);
+  const mine = you && pqLocalKey(S.chainId, v.address, you);
+  const mineRegistered = mine && byOwner[String(you).toLowerCase()] && byOwner[String(you).toLowerCase()].public_key === mine.publicKey.toLowerCase();
+  const missing = owners.filter(o => !byOwner[String(o).toLowerCase()]);
+  const ownerRows = owners.map(o => {
+    const ok = !!byOwner[String(o).toLowerCase()];
+    return `<div class="row"><span class="mono">${esc(o)}</span><span>${ok ? 'KEY REGISTERED' : 'NO KEY YET'}</span></div>`;
+  }).join('');
+  const youBlock = !you ? '<div class="admin-note">CONNECT AN OWNER WALLET TO CREATE YOUR KEY.</div>'
+    : !mine ? `<button class="btn btn-fill btn-w" onclick="pqGenerateKey()">CREATE MY POST-QUANTUM KEY</button>`
+    : `<div class="admin-note">YOUR KEY IS STORED IN THIS BROWSER${mineRegistered ? ' AND REGISTERED' : ''}.</div>
+       <button class="btn btn-w" onclick="pqExportKey()">EXPORT BACKUP</button>
+       ${mineRegistered ? '' : `<button class="btn btn-fill btn-w" onclick="doRegisterPQKey()">REGISTER MY KEY</button>`}`;
+  const canPropose = !installed && missing.length === 0;
+  return `${intro}
+    <div class="sec"><span>YOUR KEY</span><span class="line"></span></div>
+    ${youBlock}
+    <div class="sec"><span>OWNER KEYS</span><span class="line"></span></div>
+    ${ownerRows}
+    <div class="sec"><span>UPGRADE</span><span class="line"></span></div>
+    <div class="admin-note">ONE PROPOSAL: INSTALL PQEXECUTOR IN HYBRID MODE (EVERY ACTION NEEDS BOTH THE OWNERS' POST-QUANTUM KEYS AND THEIR CURRENT WALLETS), THEN LOCK THE VAULT DOWN SO ONLY THE EXECUTOR CAN ACT. IT WAITS OUT THE VAULT'S TIMELOCK LIKE ANY PROPOSAL.</div>
+    ${installed ? '<div class="admin-note">PQEXECUTOR IS ALREADY THIS VAULT\'S EXECUTOR.</div>'
+      : `<button class="btn ${canPropose ? 'btn-fill' : 'btn-disabled'} btn-w" onclick="${canPropose ? 'doProposePQUpgrade()' : ''}">${canPropose ? 'PROPOSE POST-QUANTUM UPGRADE' : 'WAITING FOR ' + missing.length + ' OWNER KEY' + (missing.length === 1 ? '' : 'S')}</button>`}`;
 }
 
 // Reports whether the write landed, because its caller shows the operator a

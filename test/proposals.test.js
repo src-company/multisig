@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createECDH, createHmac } = require('node:crypto');
 const { Readable } = require('node:stream');
-const { verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, ethers, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface } = require('../api/proposals.cjs');
+const { verifyPQKey, PQ_KEY_TYPES, verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, ethers, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface } = require('../api/proposals.cjs');
 
 const WALLET_ID = '11111111-1111-4111-8111-111111111111';
 const VAULT = '0x2222222222222222222222222222222222222222';
@@ -919,3 +919,62 @@ test('a vault is confirmed only for the owner who signed, and others are invited
   assert.throws(() => btcOwner({ network: 'signet', handle: a.handle, ...BV.signOwnerAuth(x.signer, 'signet', 'list') }, () => 'list'), /does not verify/);
 });
 
+
+// ── POST /pq-key ─────────────────────────────────────────────────────────
+// An owner publishes the hash-based key they will use under PQExecutor. The
+// row must be keyed to the RECOVERED owner and only reach put_pq_key.
+
+const PQ_VERIFIER = '0x' + '77'.repeat(20);
+const PQ_PUBLIC_KEY = '0x' + 'ab'.repeat(32);
+function pqKeyHash(m) {
+  return ethers.TypedDataEncoder.hash(
+    { name: 'Multisig', version: '1', chainId: 1, verifyingContract: VAULT.toLowerCase() },
+    PQ_KEY_TYPES,
+    { vault: VAULT.toLowerCase(), verifier: m.verifier.toLowerCase(), publicKey: m.public_key.toLowerCase(), issuedAt: m.issued_at },
+  );
+}
+function pqKey(overrides = {}, key = 1n) {
+  const m = { wallet_id: WALLET_ID, verifier: PQ_VERIFIER, public_key: PQ_PUBLIC_KEY,
+    issued_at: Math.floor(Date.now() / 1000), ...overrides };
+  m.signature = sign(pqKeyHash(m), key);
+  return m;
+}
+
+test('a signed PQ key reaches put_pq_key, keyed to the recovered owner', async () => {
+  const calls = [];
+  const deps = backend({ saveMetadata: async write => { calls.push(write); } });
+  // A caller-supplied owner and fn are ignored.
+  const body = { ...pqKey(), owner: OWNER, fn: 'propose_tx' };
+  assert.equal((await request(body, deps, {}, '/pq-key')).status, 204);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].fn, 'put_pq_key');
+  assert.equal(calls[0].args.p_owner, address(1n).toLowerCase());
+  assert.equal(calls[0].args.p_public_key, PQ_PUBLIC_KEY);
+  assert.equal(calls[0].args.p_verifier, PQ_VERIFIER);
+});
+
+test('a PQ key from a non-owner is refused', async () => {
+  const deps = backend({ readOwner: async () => false, saveMetadata: async () => { throw new Error('must not write'); } });
+  assert.equal((await request(pqKey(), deps, {}, '/pq-key')).status, 403);
+});
+
+test('a PQ key attestation is bound to its fields and its time', async () => {
+  const deps = backend();
+  const now = Date.now();
+  await assert.rejects(verifyPQKey(pqKey({ issued_at: Math.floor(now / 1000) - 3600 }), deps, now), /expired/);
+  // Swapping the key after signing changes the recovered signer, who is then
+  // not an owner in this fixture.
+  const swapped = { ...pqKey(), public_key: '0x' + 'cd'.repeat(32) };
+  const write = await verifyPQKey(swapped, backend({ readOwner: async (c, v, who) => who === address(1n).toLowerCase() }), now).catch(e => e);
+  assert.ok(write instanceof Error);
+});
+
+test('malformed PQ key registrations are refused before any read', async () => {
+  const deps = backend({ getWallet: async () => { throw new Error('must not read'); } });
+  for (const bad of [
+    { verifier: 'nope' }, { public_key: '0x' }, { public_key: '0x' + 'ab'.repeat(257) }, { public_key: '0xabc' },
+    { wallet_id: 'x' }, { issued_at: 0 },
+  ]) {
+    await assert.rejects(verifyPQKey({ ...pqKey(), ...bad }, deps), /Invalid|required|expired/);
+  }
+});

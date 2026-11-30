@@ -372,3 +372,11 @@ REVOKE ALL ON FUNCTION btc_vaults_for(text, text) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION put_btc_vault(text, text, text, text, boolean, bigint, text) TO metadata_writer;
 GRANT EXECUTE ON FUNCTION btc_vaults_for(text, text) TO metadata_writer;
 
+
+-- Post-quantum keys: written only by the service that has checked the owner's
+-- PQKey attestation, read by anyone — a key is public, and its attestation is
+-- re-verified by every client that uses it.
+REVOKE ALL ON pq_keys FROM PUBLIC, anon;
+GRANT SELECT ON pq_keys TO anon;
+REVOKE ALL ON FUNCTION put_pq_key(uuid, text, text, text, bigint, text) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION put_pq_key(uuid, text, text, text, bigint, text) TO metadata_writer;

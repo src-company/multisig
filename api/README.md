@@ -37,6 +37,30 @@ not a standing permission to rewrite a label. A replay inside that window
 rewrites the same field with the same value. This costs one wallet prompt per
 rename or relabel, which is new: these edits used to be unauthenticated.
 
+## Post-quantum keys
+
+`POST /pq-key` takes `{ wallet_id, verifier, public_key, issued_at, signature }`:
+an owner publishing the hash-based public key they will sign with under
+`PQExecutor`.
+
+- **What is checked:** the service recovers the signer from an EIP-712 `PQKey`
+  signature over the vault's own domain, and confirms `isOwner()` at the
+  current block. Only then does it call `put_pq_key` with a `metadata_writer`
+  token.
+- **Who the row belongs to:** the recovered owner, never a supplied one.
+- **Freshness:** `issued_at` is bounded to five minutes either side of service
+  time, like metadata. Only a newer attestation replaces an older one.
+- **Distinct type:** `PQKey` is a fourth primary type, so it cannot be replayed
+  as `Execute`, `Metadata` or `Action`, nor those as it.
+
+The rows are readable by anyone (`pq_keys`). Every client re-verifies the
+attestation against the vault's on-chain owners before using a key, so the
+service is admission control, not the boundary.
+
+**Deploy order:** apply `schema.sql` and `roles.sql` (schema version
+`20261130`), then deploy this service, then the dapp. The dapp's schema check
+is a minimum, so applying the database first is safe.
+
 ## Signed unsign
 
 `POST /action` takes `{ tx_id, action: "unsign", issued_at, signature }` and
