@@ -8331,16 +8331,26 @@ function renderCreatePQ(c){
       <span style="font-size:10px;color:var(--d);line-height:1.5">Hash-based signing through PQExecutor, in hybrid mode: every action needs the owners' post-quantum keys and their wallets</span>
     </div>`;
   if(!c.pq) return toggle + '</div>';
+  const small = 'margin-top:8px;padding:0 16px;font-size:10px';
   const mine = pending
-    ? `<div class="policy-note" style="margin:8px 0 0">YOUR PUBLIC KEY (SHARE WITH THE CREATOR IF YOU ARE A CO-OWNER):<br><span class="mono" style="word-break:break-all">${esc(pending.publicKey)}</span></div>`
-    : `<button class="btn btn-outline" style="margin-top:8px;padding:0 16px;font-size:10px" onclick="pqCreatePendingKey()">CREATE MY POST-QUANTUM KEY</button>`;
+    ? `<div class="policy-note" style="margin:8px 0 0">YOUR PUBLIC KEY (SHARE WITH THE CREATOR IF YOU ARE A CO-OWNER):<br><span class="mono" style="word-break:break-all">${esc(pending.publicKey)}</span></div>
+       <div style="display:flex;gap:8px;flex-wrap:wrap">
+         <button class="btn btn-outline" style="${small}" onclick="copyText('${jstr(pending.publicKey)}','PUBLIC KEY COPIED')">COPY PUBLIC KEY</button>
+         <button class="btn btn-outline" style="${small}" onclick="pqExportPendingKey()">EXPORT KEY BACKUP</button>
+       </div>`
+    : `<div style="display:flex;gap:8px;flex-wrap:wrap">
+         <button class="btn btn-outline" style="${small}" onclick="pqCreatePendingKey()">CREATE MY POST-QUANTUM KEY</button>
+         <button class="btn btn-outline" style="${small}" onclick="pqImportKey()">IMPORT KEY BACKUP</button>
+       </div>`;
   const rows = c.owners.map((o, i) => {
     const isYou = you && String(o.addr).trim().toLowerCase() === String(you).toLowerCase();
     if(isYou) return `<div class="policy-note" style="margin:6px 0 0">OWNER ${i+1}: ${pending ? 'USES YOUR KEY FROM THIS BROWSER' : 'CREATE YOUR KEY ABOVE'}</div>`;
-    return `<input class="inp" id="cf-pq-${i}" aria-label="Owner ${i+1} post-quantum public key" placeholder="OWNER ${i+1} POST-QUANTUM PUBLIC KEY (0x...)" value="${esc(o.pqKey||'')}" oninput="S.cf.owners[${i}].pqKey=this.value.trim()">`;
+    const k = String(o.pqKey||'').trim();
+    const bad = k && !/^0x[0-9a-fA-F]{64}$/.test(k);
+    return `<input class="inp" id="cf-pq-${i}" aria-label="Owner ${i+1} post-quantum public key" aria-invalid="${bad?'true':'false'}" style="${bad?'border-color:var(--r)':''}" placeholder="OWNER ${i+1} POST-QUANTUM PUBLIC KEY (0x + 64 HEX)" value="${esc(o.pqKey||'')}" oninput="S.cf.owners[${i}].pqKey=this.value.trim()" onchange="render()">${bad?`<div class="policy-note" style="margin:4px 0 0">A POST-QUANTUM PUBLIC KEY IS 0x FOLLOWED BY 64 HEX CHARACTERS</div>`:''}`;
   }).join('');
   return toggle + mine + `<div style="margin-top:8px">${rows}</div>
-    <div class="policy-note" style="margin:8px 0 0">Born locked down: the vault's only owner is PQExecutor. Deploys to one chain. Co-owners open the vault by its address and press ADOPT in Admin &rarr; QUANTUM.</div></div>`;
+    <div class="policy-note" style="margin:8px 0 0">Born locked down: the vault's only owner is PQExecutor. Deploys to one chain. Co-owners open the vault by its address and press ADOPT in Admin &rarr; QUANTUM. Every owner should export a key backup: without the key in a browser, that owner cannot sign.</div></div>`;
 }
 
 function renderCreate(mob){
@@ -11277,6 +11287,65 @@ function pqExportKey() {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+// A backup made before the vault existed: the same file shape, without a vault.
+function pqExportPendingKey() {
+  const you = getYou();
+  const chainId = (NETS[S.cf.net] || {}).id;
+  const k = you && pqPendingKey(chainId, you);
+  if (!k) return;
+  const blob = new Blob([JSON.stringify({ vault: null, chainId, owner: you, ...k }, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'pq-key-pending-' + chainId + '-' + you.slice(0, 10) + '.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// Checks a backup file's contents before anything is stored. An SLH-DSA-SHA2-128s
+// secret key is SK.seed | SK.prf | PK.seed | PK.root, so its last 32 bytes are
+// the public key; a test signature must also verify. Returns { ok, why, key }.
+function pqCheckBackup(b, you) {
+  if (!b || typeof b !== 'object') return { ok: false, why: 'NOT A POST-QUANTUM KEY BACKUP' };
+  if (b.scheme && b.scheme !== 'slhdsa-sha2-128s') return { ok: false, why: 'UNSUPPORTED KEY SCHEME' };
+  const pk = String(b.publicKey || '').toLowerCase(), sk = String(b.secretKey || '').toLowerCase();
+  if (!/^0x[0-9a-f]{64}$/.test(pk) || !/^0x[0-9a-f]{128}$/.test(sk)) return { ok: false, why: 'NOT A POST-QUANTUM KEY BACKUP' };
+  if (sk.slice(-64) !== pk.slice(2)) return { ok: false, why: 'THE BACKUP\'S KEYS DO NOT MATCH' };
+  if (!b.owner || String(b.owner).toLowerCase() !== String(you).toLowerCase()) return { ok: false, why: 'THIS BACKUP BELONGS TO ' + (b.owner ? shortAddr(String(b.owner)) : 'ANOTHER WALLET') + ' — CONNECT THAT WALLET' };
+  if (b.vault != null && !/^0x[0-9a-fA-F]{40}$/.test(String(b.vault))) return { ok: false, why: 'NOT A POST-QUANTUM KEY BACKUP' };
+  const probe = pqHexBytes('0x' + '5a'.repeat(32));
+  if (!window.SlhDsa.verify(pqHexBytes(pk), probe, window.SlhDsa.sign(pqHexBytes(sk), probe))) return { ok: false, why: 'THE BACKUP\'S KEY DOES NOT SIGN' };
+  return { ok: true, key: { scheme: 'slhdsa-sha2-128s', publicKey: pk, secretKey: sk, createdAt: Number(b.createdAt) || Math.floor(Date.now() / 1000) } };
+}
+
+// Restores a backup into this browser: under its vault, or as the pending key
+// when it predates one. Never replaces a different key already stored.
+async function pqImportKey() {
+  const you = getYou();
+  if (!you) { flash('CONNECT THE OWNER WALLET FIRST'); return; }
+  try { await loadPQ(); } catch (e) { flash(e.message); return; }
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'application/json,.json';
+  input.onchange = async () => {
+    const file = input.files && input.files[0];
+    if (!file) return;
+    let b;
+    try { b = JSON.parse(await file.text()); } catch (e) { flash('NOT A POST-QUANTUM KEY BACKUP'); return; }
+    const chk = pqCheckBackup(b, you);
+    if (!chk.ok) { flash(chk.why, 6000); return; }
+    const chainId = Number(b.chainId) || S.chainId;
+    const slot = b.vault ? pqKeySlot(chainId, b.vault, you) : pqPendingSlot(chainId, you);
+    const have = b.vault ? pqLocalKey(chainId, b.vault, you) : pqPendingKey(chainId, you);
+    if (have && have.publicKey.toLowerCase() !== chk.key.publicKey) { flash('A DIFFERENT KEY IS ALREADY STORED HERE — NOT REPLACED', 6000); return; }
+    lsSet(slot, JSON.stringify(chk.key));
+    flash(b.vault ? 'KEY RESTORED FOR ' + shortAddr(String(b.vault)) : 'KEY RESTORED', 5000);
+    const v = S.vaults[S.sel];
+    if (v && b.vault && v.address.toLowerCase() === String(b.vault).toLowerCase()) await pqRefresh(v);
+    else render();
+  };
+  input.click();
+}
+
 async function prodRegisterPQKey() {
   const w = requireSigner(); if (!w) return;
   const v = S.vaults[S.sel];
@@ -11507,7 +11576,7 @@ async function prodPQRelease(i) {
   const w = requireSigner(); if (!w) return;
   const c = pqContext(); if (!c) return;
   const p = c.st.op.proposals[i];
-  if (!p || p.status !== 'ready') return;
+  if (!p || pqStatusNow(p, NOW()) !== 'ready') return;
   try { await pqSend(w, c.dep.executor, window.PQExec.executeQueuedData(p.row, c.v.address), 'RELEASE'); }
   catch (e) { console.error(e); flash(e.shortMessage || e.message || 'FAILED'); }
   await reloadVault(S.sel);
@@ -11542,7 +11611,31 @@ async function prodPQLock() {
 }
 const doPQLock = guardSubmit(prodPQLock);
 
-const PQ_STATUS = { open: 'COLLECTING SIGNATURES', queued: 'QUEUED', ready: 'READY TO RELEASE', lapsed: 'LAPSED (PAST GRACE)', closed: 'CLOSED', stale: 'STALE (KEYS CHANGED)', expired: 'EXPIRED' };
+const PQ_STATUS = { open: 'COLLECTING SIGNATURES', queued: 'IN TIMELOCK', ready: 'READY TO RELEASE', lapsed: 'LAPSED (PAST GRACE)', closed: 'DONE', stale: 'STALE (KEYS CHANGED)', expired: 'EXPIRED' };
+
+// A queued entry matures on the clock, not on a reload: read its status with
+// the current time so RELEASE appears the moment the timelock ends.
+function pqStatusNow(p, now) {
+  if (p.status === 'queued' && p.eta && now >= p.eta) return 'ready';
+  return p.status;
+}
+
+// Ticks the IN TIMELOCK countdowns in place each second, and re-renders once
+// when one reaches zero so its RELEASE button appears.
+function tickPQCountdowns() {
+  if (document.hidden) return;
+  const els = document.querySelectorAll('[data-pq-eta]');
+  if (!els.length) return;
+  const now = NOW();
+  let crossed = false;
+  els.forEach(el => {
+    const left = (+el.dataset.pqEta) - now;
+    if (left > 0) el.textContent = 'RELEASABLE IN ' + fmtEta(+el.dataset.pqEta);
+    else crossed = true;
+  });
+  if (crossed && !document.querySelector('.content input:focus, .content textarea:focus')) render();
+}
+setInterval(tickPQCountdowns, 1000);
 
 function renderPQOperating(v, st, dep, locked) {
   const op = st.op;
@@ -11556,8 +11649,10 @@ function renderPQOperating(v, st, dep, locked) {
   const pending = pqPendingWalletEntries(v);
   const head = `<div class="sec"><span>POST-QUANTUM EXECUTOR</span><span class="line"></span></div>
     <div class="row"><span>KEYS</span><span>${s.threshold} OF ${s.keys.length} POST-QUANTUM SIGNATURES${s.ecdsaThreshold ? ` + ${s.ecdsaThreshold} OF ${s.ecdsaSigners.length} WALLET SIGNATURES (HYBRID)` : ''}</span></div>
-    <div class="row"><span>TIMELOCK</span><span>${s.delay ? esc(String(s.delay)) + 'S' : 'NONE'}</span></div>
+    <div class="row"><span>TIMELOCK</span><span>${s.delay ? fmtDelay(s.delay) : 'NONE'}</span></div>
     <div class="row"><span>YOU</span><span>${myIdx >= 0 ? 'KEY #' + myIdx + ' IN THIS BROWSER' : 'NO VAULT KEY IN THIS BROWSER'}${isHybridSigner ? ' · HYBRID SIGNER' : ''}</span></div>
+    ${you ? (myIdx >= 0 ? `<button class="btn btn-w" onclick="pqExportKey()">EXPORT KEY BACKUP</button>`
+      : `<div class="admin-note">SIGNING NEEDS YOUR POST-QUANTUM KEY IN THIS BROWSER. RESTORE IT FROM YOUR BACKUP FILE.</div><button class="btn btn-w" onclick="pqImportKey()">IMPORT KEY BACKUP</button>`) : ''}
     ${myIdx < 0 && you && pqMyKeyIndex(s, pqPendingKey(S.chainId, you)) >= 0 ? `<div class="admin-note">THIS VAULT LISTS THE PENDING KEY IN THIS BROWSER.</div><button class="btn btn-fill btn-w" onclick="doPQAdopt()">ADOPT KEY FOR THIS VAULT</button>` : ''}
     ${locked ? '' : `<div class="admin-note">THE EXECUTOR IS INSTALLED BUT THE VAULT IS NOT LOCKED DOWN: ITS CURRENT OWNERS CAN STILL ACT ALONE.</div><button class="btn btn-fill btn-w" onclick="doPQLock()">PROPOSE LOCK NOW</button>`}
     ${pending.length ? `<div class="admin-note">${pending.length} ENTR${pending.length === 1 ? 'Y' : 'IES'} WAITING IN THE VAULT'S OWN QUEUE.</div><button class="btn btn-w" onclick="doPQCancelWalletEntries()">PROPOSE CANCELLING THEM</button>` : ''}`;
@@ -11566,22 +11661,29 @@ function renderPQOperating(v, st, dep, locked) {
     <input class="inp" id="pq-new-value" placeholder="AMOUNT IN ETH (0)" aria-label="Amount in ETH" value="${esc(f.value || '')}" oninput="S.pqNew=Object.assign(S.pqNew||{},{value:this.value})">
     <input class="inp" id="pq-new-data" placeholder="0x CALLDATA (OPTIONAL)" aria-label="Calldata" value="${esc(f.data || '')}" oninput="S.pqNew=Object.assign(S.pqNew||{},{data:this.value})">
     <button class="btn ${myIdx >= 0 ? 'btn-fill' : 'btn-disabled'} btn-w" onclick="${myIdx >= 0 ? 'doPQNew()' : ''}">PROPOSE AND SIGN</button>`;
+  const now = NOW();
   const list = op.proposals.length ? op.proposals.map((p, i) => {
     const r = p.row;
+    const status = pqStatusNow(p, now);
     const mineSigned = p.ver.pq.some(x => x.keyIndex === myIdx) && (!isHybridSigner || p.ver.ecdsa.some(x => x.signer === String(you).toLowerCase()));
     const what = r.kind === 'execute' ? `SEND ${esc(ethers.formatEther(BigInt(r.value || 0)))} ETH TO ${esc(r.target)}${r.call_data && r.call_data !== '0x' ? ' WITH CALLDATA' : ''}`
       : r.kind === 'lock' ? 'LOCK VAULT DOWN' : r.kind === 'cancel' ? `CANCEL ${(r.hashes || []).length} QUEUED` : `CANCEL ${(r.hashes || []).length} VAULT ENTR${(r.hashes || []).length === 1 ? 'Y' : 'IES'}`;
     const counts = `${p.ver.pq.length}/${s.threshold} PQ${s.ecdsaThreshold ? ` · ${p.ver.ecdsa.length}/${s.ecdsaThreshold} WALLET` : ''}`;
+    const need = status === 'open' && !p.bundle.ready
+      ? 'NEEDS ' + [p.bundle.needPQ ? p.bundle.needPQ + ' MORE PQ' : '', p.bundle.needECDSA ? p.bundle.needECDSA + ' MORE WALLET' : ''].filter(Boolean).join(' + ')
+      : status === 'open' ? 'READY TO SUBMIT' : '';
+    const clock = status === 'queued' && p.eta ? `<span data-pq-eta="${Number(p.eta)}">RELEASABLE IN ${fmtEta(Number(p.eta))}</span>` : '';
     let actions = '';
-    if (p.status === 'open') {
+    if (status === 'open') {
       if (myIdx >= 0 && !mineSigned) actions += `<button class="btn btn-w" onclick="doPQSign(${i})">SIGN</button>`;
       if (p.bundle.ready) actions += `<button class="btn btn-fill btn-w" onclick="doPQSubmit(${i})">SUBMIT</button>`;
-    } else if (p.status === 'ready') {
+    } else if (status === 'ready') {
       actions += `<button class="btn btn-fill btn-w" onclick="doPQRelease(${i})">RELEASE</button>`;
     }
-    if ((p.status === 'queued' || p.status === 'ready') && myIdx >= 0) actions += `<button class="btn btn-w" onclick="doPQCancelEntry(${i})">PROPOSE CANCEL</button>`;
-    return `<div class="tx"><div class="row"><span>${what}</span><span>${PQ_STATUS[p.status] || esc(p.status)}</span></div>
-      <div class="row"><span>${esc(r.description || '')}</span><span>${counts}</span></div>${actions}</div>`;
+    if ((status === 'queued' || status === 'ready') && myIdx >= 0) actions += `<button class="btn btn-w" onclick="doPQCancelEntry(${i})">PROPOSE CANCEL</button>`;
+    return `<div class="tx"><div class="row"><span>${what}</span><span>${PQ_STATUS[status] || esc(status)}</span></div>
+      <div class="row"><span>${esc(r.description || '')}</span><span>${counts}</span></div>
+      ${need || clock ? `<div class="row"><span></span><span>${clock || need}</span></div>` : ''}${actions}</div>`;
   }).join('') : '<div class="admin-note">NO POST-QUANTUM PROPOSALS YET.</div>';
   return head + form + `<div class="sec"><span>PROPOSALS</span><span class="line"></span></div>` + list;
 }
@@ -11609,7 +11711,8 @@ function renderPQ(v, mob) {
     return `<div class="row"><span class="mono">${esc(o)}</span><span>${ok ? 'KEY REGISTERED' : 'NO KEY YET'}</span></div>`;
   }).join('');
   const youBlock = !you ? '<div class="admin-note">CONNECT AN OWNER WALLET TO CREATE YOUR KEY.</div>'
-    : !mine ? `<button class="btn btn-fill btn-w" onclick="pqGenerateKey()">CREATE MY POST-QUANTUM KEY</button>`
+    : !mine ? `<button class="btn btn-fill btn-w" onclick="pqGenerateKey()">CREATE MY POST-QUANTUM KEY</button>
+       <button class="btn btn-w" onclick="pqImportKey()">IMPORT KEY BACKUP</button>`
     : `<div class="admin-note">YOUR KEY IS STORED IN THIS BROWSER${mineRegistered ? ' AND REGISTERED' : ''}.</div>
        <button class="btn btn-w" onclick="pqExportKey()">EXPORT BACKUP</button>
        ${mineRegistered ? '' : `<button class="btn btn-fill btn-w" onclick="doRegisterPQKey()">REGISTER MY KEY</button>`}`;

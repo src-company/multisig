@@ -48,7 +48,7 @@ const sandbox = { crypto: webcrypto, console, setTimeout: () => {}, localStorage
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
 vm.createContext(sandbox);
-for (const f of ['ethers.slim.min.js', 'hashsig.js', 'pqexecutor.js']) {
+for (const f of ['ethers.slim.min.js', 'hashsig.js', 'slhdsa.min.js', 'pqexecutor.js']) {
   vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', f), 'utf8'), sandbox);
 }
 const STORE = {};
@@ -65,9 +65,12 @@ vm.runInContext(`
   var CODE = '0x60';
   function makeProvider() { return { getCode: async () => CODE }; }
   var WNS_CHAIN_ID = 1;
+  var NOW_AT = 1900000000;
+  function NOW() { return NOW_AT; }
 `, Object.assign(sandbox, { STORE }));
 const NEEDED = ['pqTestnet', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS',
-  'pqPendingSlot', 'pqPendingKey', 'pqAdoptPending', 'pqDeployContext', 'renderCreatePQ', 'deployGasEstimate'];
+  'pqPendingSlot', 'pqPendingKey', 'pqAdoptPending', 'pqDeployContext', 'renderCreatePQ', 'deployGasEstimate',
+  'fmtDelay', 'fmtEta', 'pqStatusNow', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr'];
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + NEEDED.map(n => `globalThis.${n} = ${n};`).join('\n'), sandbox);
 const { PQExec, ethers } = sandbox;
 
@@ -267,4 +270,48 @@ test('the gas estimate covers configure on a quantum-safe deploy', () => {
   const plain = sandbox.deployGasEstimate(base, 11155111);
   const pq = sandbox.deployGasEstimate({ ...base, pq: { keys: ['a', 'b'], signers: ['x', 'y'] } }, 11155111);
   assert.ok(pq > plain + 300000n);
+});
+
+test('a queued entry counts down and turns releasable on the clock; open ones say what they need', () => {
+  vm.runInContext(`you = ${JSON.stringify(OWNERS[0])}; NOW_AT = 1900000000;`, sandbox);
+  const myPk = '0x' + '01'.repeat(32);
+  STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: myPk, secretKey: '0x00' });
+  const state = { threshold: 2, nonce: 0, epoch: 1, ecdsaThreshold: 2, delay: 120,
+    keys: [{ verifier: DEP.verifiers.slhdsa, id: '0x' + '11'.repeat(32), publicKey: myPk }], ecdsaSigners: [OWNERS[0].toLowerCase()] };
+  const row = { kind: 'execute', target: A(0xdead), value: '1', call_data: '0x' };
+  const proposals = [
+    { row, digest: '0x' + 'aa'.repeat(32), status: 'queued', eta: 1900000090, ver: { pq: [], ecdsa: [] }, bundle: { ready: true } },
+    { row, digest: '0x' + 'bb'.repeat(32), status: 'open', ver: { pq: [{ keyIndex: 0 }], ecdsa: [] }, bundle: { ready: false, needPQ: 1, needECDSA: 2 } },
+  ];
+  sandbox.S.pq = { [key]: { loading: false, dep: DEP, rows: [], op: { state, proposals } } };
+  const draw = () => sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false).split('<div class="tx">').slice(1);
+  let cards = draw();
+  assert.match(cards[0], /IN TIMELOCK/);
+  assert.match(cards[0], /data-pq-eta="1900000090">RELEASABLE IN 1M 30S/);
+  assert.doesNotMatch(cards[0], /doPQRelease/);
+  assert.match(cards[1], /NEEDS 1 MORE PQ \+ 2 MORE WALLET/);
+  assert.match(sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false), /TIMELOCK<\/span><span>2 MINS/);
+  vm.runInContext('NOW_AT = 1900000090;', sandbox);
+  cards = draw();
+  assert.match(cards[0], /READY TO RELEASE/);
+  assert.match(cards[0], /doPQRelease\(0\)/);
+  delete STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])];
+});
+
+test('a key backup is checked before it is restored', () => {
+  const kp = sandbox.SlhDsa.keygen();
+  const pk = sandbox.HashSig.toHex(kp.publicKey), sk = sandbox.HashSig.toHex(kp.secretKey);
+  const good = { scheme: 'slhdsa-sha2-128s', vault: VAULT, chainId: 11155111, owner: OWNERS[0], publicKey: pk, secretKey: sk };
+  const ok = sandbox.pqCheckBackup(good, OWNERS[0].toUpperCase().replace('0X', '0x'));
+  assert.strictEqual(ok.ok, true);
+  assert.strictEqual(ok.key.publicKey, pk.toLowerCase());
+  assert.match(sandbox.pqCheckBackup(good, OWNERS[1]).why, /BELONGS TO/);
+  assert.match(sandbox.pqCheckBackup({ ...good, publicKey: '0x' + '00'.repeat(32) }, OWNERS[0]).why, /DO NOT MATCH/);
+  assert.match(sandbox.pqCheckBackup({ ...good, secretKey: '0x12' }, OWNERS[0]).why, /NOT A POST-QUANTUM KEY BACKUP/);
+  assert.match(sandbox.pqCheckBackup({ ...good, scheme: 'wots' }, OWNERS[0]).why, /UNSUPPORTED/);
+  assert.match(sandbox.pqCheckBackup(null, OWNERS[0]).why, /NOT A POST-QUANTUM KEY BACKUP/);
+  // A secret key whose public half matches but whose seed is not the key's own does not sign.
+  const forged = '0x' + '00'.repeat(32) + sk.slice(66);
+  assert.match(sandbox.pqCheckBackup({ ...good, secretKey: forged }, OWNERS[0]).why, /DOES NOT SIGN/);
+  assert.strictEqual(sandbox.pqCheckBackup({ ...good, vault: null }, OWNERS[0]).ok, true);
 });
