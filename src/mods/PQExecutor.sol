@@ -4,59 +4,86 @@ pragma solidity ^0.8.34;
 import {IMultisig} from "./interfaces/IMultisig.sol";
 import {IPQVerifier, STATELESS} from "./interfaces/IPQVerifier.sol";
 
-/// @dev The wallet's own timelock, read here rather than added to IMultisig:
-/// editing that shared file would change the metadata, and so the published
-/// init code, of modules already deployed from it.
-interface IMultisigTimelock {
+/// @dev The wallet functions this module reads, declared here rather than
+/// added to IMultisig: editing that shared file would change the metadata, and
+/// so the published init code, of modules already deployed from it.
+interface IMultisigOwners {
+    function addOwner(address owner) external payable;
+    function removeOwner(address prevOwner, address owner) external payable;
+    function setThreshold(uint256 threshold) external payable;
+    function batch(address[] calldata targets, uint256[] calldata values, bytes[] calldata datas) external payable;
+}
+
+interface IMultisigView {
     function delay() external view returns (uint32);
     function queued(bytes32 txHash) external view returns (uint256);
+    function getOwners() external view returns (address[] memory);
 }
 
 /// @dev EXPERIMENTAL executor module authorising wallet execution with
 /// post-quantum signatures through pluggable verifier contracts. Each key
 /// names an IPQVerifier and its public key bytes, so one wallet can mix
-/// schemes — stateful hash-based (WotsXmssVerifier, TargetSumXmssVerifier),
-/// stateless hash-based (SlhDsaSha2_128sVerifier, FIPS 205) — and new schemes
-/// need no change here. The successor to HashSigExecutor, with the same
-/// composition with the wallet:
+/// schemes — stateless SLH-DSA (FIPS 205), stateful WOTS/XMSS and target-sum
+/// XMSS — and new schemes need no change here. Successor to HashSigExecutor,
+/// with the findings of its external review addressed (audit/).
 ///
-/// - Execution waits for the LONGER of this module's delay and the wallet's
-///   own `delay()`, so installing it never shortens the wallet's timelock.
-/// - Cancels are immediate at threshold: `cancel` for this module's queue,
-///   `cancelWallet` for the wallet's own (the module takes the executor slot
-///   TimelockExecutor would otherwise hold, so it provides that brake).
-/// - HYBRID MODE (`ecdsaThreshold != 0`): every action also needs that many
-///   ECDSA signatures from a module-held signer set over the same digest, so
-///   an attacker must break both elliptic curves and the post-quantum code.
+/// TIMELOCK. The executor bypasses the wallet's timelock, so this module
+/// applies it instead: `execute` queues for the wallet's own `delay()`, read
+/// at queue time, and a matured entry may be released for GRACE afterwards,
+/// then expires. There is no separate module delay to fall out of step with
+/// the wallet's (a longer one would let ECDSA owners outrun the signers).
+///
+/// AUTHORITY. Until the wallet is locked down, its ECDSA owners keep their
+/// full authority — after the wallet delay they can reconfigure or remove this
+/// module. The post-quantum guarantee is complete only once the module is the
+/// wallet's sole owner. `lockWallet` does that IMMEDIATELY at threshold, and
+/// the batch cancels clear what the owners queued before it.
+///
+/// BRAKES, immediate at threshold: `cancel` (this module's queue) and
+/// `cancelWallet` (the wallet's own queue), each over a LIST of entries in one
+/// bundle; entries already gone are skipped, so one late entry cannot sink the
+/// rest, and the bundle always verifies and burns.
+///
+/// FRESHNESS. Every digest carries the wallet's `epoch`, which `configure`
+/// bumps: rotating keys or thresholds kills all outstanding signatures and
+/// queued entries signed under the old set. Execute bundles also carry a
+/// signed `deadline`.
+///
+/// HYBRID MODE (`ecdsaThreshold != 0`): every action also needs that many
+/// ECDSA signatures from a module-held signer set over the same digest, so an
+/// attacker must break both elliptic curves and the post-quantum code.
 ///
 /// STATEFUL keys: the verifier returns the one-time index a signature used and
-/// this module burns it, per key, so it can never verify again. Signers must
-/// still never release two signatures on one index (see dapp/hashsig.js).
-/// STATELESS keys (verifier returns STATELESS) burn nothing.
+/// this module burns it, per key, per chain. Signers must still never release
+/// two signatures on one index, and must keep ONE counter per key across all
+/// chains (see dapp/hashsig.js). STATELESS keys burn nothing.
 ///
 /// A verifier has full authority over the keys that name it: the wallet
 /// chooses verifiers in `configure`, which is itself threshold-authorised.
 ///
-/// Bundle size: SLH-DSA-SHA2-128s signatures are 7,856 bytes, so keep the
-/// threshold of such keys low enough for the whole transaction to stay under
-/// the ~128 KB public mempools relay (about 14 of them, less with others).
+/// Bundle size: signatures are verifier-specific — WOTS/XMSS 2,272 + 32·height
+/// bytes, SLH-DSA-SHA2-128s 7,856 — and the whole transaction must stay under
+/// the ~128 KB public mempools relay, so size thresholds to the schemes used.
 ///
 /// Singleton — one deployment serves all multisigs, keyed by msg.sender.
-///
-/// WARNING: Do NOT deploy at a vanity `0x1111` address (pre/post guard).
+/// The constructor refuses a `0x1111`-marked (guard) address.
 contract PQExecutor {
-    event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 delay);
+    event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 epoch);
     event HybridConfigured(address indexed multisig, uint256 signers, uint16 ecdsaThreshold);
     event Executed(address indexed multisig, bytes32 indexed hash, uint32 nonce);
     event Queued(address indexed multisig, bytes32 indexed hash, uint256 eta);
     event Cancelled(address indexed multisig, bytes32 indexed hash);
     event WalletCancelled(address indexed multisig, bytes32 indexed txHash);
+    event WalletLocked(address indexed multisig, uint256 ownersRemoved);
 
     error InvalidSig();
     error OneTimeUsed();
     error InvalidConfig();
-    error NotReady(uint256 eta);
     error NotQueued();
+    error NotReady(uint256 eta);
+    error Expired(uint256 at);
+    error StaleEpoch();
+    error AlreadyLocked();
 
     /// @dev One signer's key: the verifier for its scheme and its encoded
     /// public key. `id` = keccak256(abi.encode(verifier, publicKey)) keys the
@@ -83,10 +110,13 @@ contract PQExecutor {
 
     struct Config {
         uint16 threshold;
-        uint32 delay;
         uint32 nonce;
+        uint32 epoch;
         uint16 ecdsaThreshold;
     }
+
+    /// @dev How long a matured queue entry stays releasable.
+    uint256 public constant GRACE = 14 days;
 
     /// @dev Bounds per-key storage; the largest built-in public key is 96 bytes.
     uint256 constant MAX_PUBLIC_KEY = 256;
@@ -95,10 +125,13 @@ contract PQExecutor {
     /// a locked-down wallet; see the note on bundle size above.
     uint256 constant MAX_KEYS = 32;
 
-    bytes32 constant EXECUTE_TYPEHASH =
-        keccak256("PQExecute(address multisig,address target,uint256 value,bytes data,uint32 nonce)");
-    bytes32 constant CANCEL_TYPEHASH = keccak256("PQCancel(address multisig,bytes32 hash)");
-    bytes32 constant CANCEL_WALLET_TYPEHASH = keccak256("PQCancelWallet(address multisig,bytes32 txHash)");
+    bytes32 constant EXECUTE_TYPEHASH = keccak256(
+        "PQExecute(address multisig,address target,uint256 value,bytes data,uint32 nonce,uint32 epoch,uint48 deadline)"
+    );
+    bytes32 constant CANCEL_TYPEHASH = keccak256("PQCancel(address multisig,bytes32[] hashes,uint32 epoch)");
+    bytes32 constant CANCEL_WALLET_TYPEHASH =
+        keccak256("PQCancelWallet(address multisig,bytes32[] txHashes,uint32 epoch)");
+    bytes32 constant LOCK_TYPEHASH = keccak256("PQLockWallet(address multisig,uint32 nonce,uint32 epoch)");
 
     mapping(address multisig => Config) public configs;
     mapping(address multisig => Key[]) internal _keys;
@@ -107,27 +140,29 @@ contract PQExecutor {
     mapping(address multisig => address[]) internal _ecdsaSigners;
     mapping(address multisig => mapping(address signer => bool)) public isEcdsaSigner;
 
-    constructor() payable {}
+    constructor() payable {
+        uint160 a = uint160(address(this));
+        require(a >> 144 != 0x1111 && a & 0xFFFF != 0x1111, InvalidConfig());
+    }
 
     // ───────── Configuration (called by the wallet) ─────────
 
     /// @dev Replaces the caller's key set and, for hybrid mode, its ECDSA
-    /// signer set (`ecdsaThreshold` 0 with no signers = hash-only). Roots and
-    /// signers must be strictly ascending. The nonce is kept, and entries
-    /// already queued are NOT cancelled — cancel them explicitly when rotating
-    /// away from a compromised key.
+    /// signer set (`ecdsaThreshold` 0 with no signers = hash-only). Key ids
+    /// and signers must be strictly ascending. Bumps the epoch, which
+    /// invalidates every outstanding signature and queued entry made under the
+    /// previous configuration; the nonce is kept.
     function configure(
         KeyInput[] calldata keys,
         uint16 threshold,
-        uint32 delay,
         address[] calldata ecdsaSigners,
         uint16 ecdsaThreshold
     ) public {
-        _setKeys(keys, threshold, delay);
+        _setKeys(keys, threshold);
         _setEcdsa(ecdsaSigners, ecdsaThreshold);
     }
 
-    function _setKeys(KeyInput[] calldata keys, uint16 threshold, uint32 delay) internal {
+    function _setKeys(KeyInput[] calldata keys, uint16 threshold) internal {
         uint256 len = keys.length;
         require(threshold != 0 && threshold <= len && len <= MAX_KEYS, InvalidConfig());
         delete _keys[msg.sender];
@@ -143,8 +178,12 @@ contract PQExecutor {
         }
         Config storage c = configs[msg.sender];
         c.threshold = threshold;
-        c.delay = delay;
-        emit Configured(msg.sender, len, threshold, delay);
+        uint32 epoch;
+        unchecked {
+            epoch = c.epoch + 1;
+        }
+        c.epoch = epoch;
+        emit Configured(msg.sender, len, threshold, epoch);
     }
 
     function _setEcdsa(address[] calldata signers, uint16 ecdsaThreshold) internal {
@@ -169,22 +208,36 @@ contract PQExecutor {
 
     // ───────── Authorised actions ─────────
 
-    /// @dev Verifies `threshold` hash-based signatures (and, in hybrid mode,
-    /// `ecdsaThreshold` ECDSA signatures in `ecdsa`) over the module's own
-    /// digest at the wallet's module nonce, then executes through the executor
-    /// bypass — or queues for the effective delay when there is one.
+    /// @dev Verifies `threshold` post-quantum signatures (and, in hybrid mode,
+    /// `ecdsaThreshold` ECDSA signatures in `ecdsa`) over the execute digest at
+    /// the wallet's module nonce and epoch, then executes through the executor
+    /// bypass — or, when the wallet has a delay, queues for it.
     function execute(
         address multisig,
         address target,
         uint256 value,
         bytes calldata data,
+        uint48 deadline,
         Sig[] calldata sigs,
         bytes calldata ecdsa
     ) public {
-        uint32 n = _useNonce(multisig);
-        bytes32 hash = getExecuteHash(multisig, target, value, data, n);
+        require(block.timestamp <= deadline, Expired(deadline));
+        bytes32 hash = _useExecuteHash(multisig, target, value, keccak256(data), deadline);
         _authorize(multisig, hash, sigs, ecdsa);
-        _dispatch(multisig, target, value, data, hash, n);
+        _dispatch(multisig, target, value, data, hash);
+    }
+
+    /// @dev Consumes the nonce and returns the digest it signs.
+    function _useExecuteHash(address multisig, address target, uint256 value, bytes32 dataHash, uint48 deadline)
+        internal
+        returns (bytes32)
+    {
+        Config storage c = configs[multisig];
+        uint32 n = c.nonce;
+        unchecked {
+            c.nonce = n + 1;
+        }
+        return _executeHash(multisig, target, value, dataHash, n, c.epoch, deadline);
     }
 
     function _useNonce(address multisig) internal returns (uint32 n) {
@@ -195,13 +248,13 @@ contract PQExecutor {
         }
     }
 
-    function _dispatch(address multisig, address target, uint256 value, bytes calldata data, bytes32 hash, uint32 n)
-        internal
-    {
+    function _dispatch(address multisig, address target, uint256 value, bytes calldata data, bytes32 hash) internal {
         uint256 delay = effectiveDelay(multisig);
         if (delay == 0) {
             IMultisig(multisig).execute(target, value, data, "");
-            emit Executed(multisig, hash, n);
+            unchecked {
+                emit Executed(multisig, hash, configs[multisig].nonce - 1);
+            }
         } else {
             uint256 eta = block.timestamp + delay;
             queued[multisig][hash] = eta;
@@ -209,38 +262,109 @@ contract PQExecutor {
         }
     }
 
-    /// @dev Permissionless once the queued entry has matured.
-    function executeQueued(address multisig, address target, uint256 value, bytes calldata data, uint32 nonce) public {
-        bytes32 hash = getExecuteHash(multisig, target, value, data, nonce);
+    /// @dev Releases a matured entry: permissionless, from its eta until GRACE
+    /// after it, and only while the wallet is still on the epoch it was signed
+    /// under. Entries release in any order — put dependent steps in one
+    /// entry through the wallet's `batch`.
+    function executeQueued(
+        address multisig,
+        address target,
+        uint256 value,
+        bytes calldata data,
+        uint32 nonce,
+        uint32 epoch,
+        uint48 deadline
+    ) public {
+        bytes32 hash = getExecuteHash(multisig, target, value, data, nonce, epoch, deadline);
         uint256 eta = queued[multisig][hash];
-        require(eta != 0 && block.timestamp >= eta, NotReady(eta));
+        require(eta != 0, NotQueued());
+        require(epoch == configs[multisig].epoch, StaleEpoch());
+        require(block.timestamp >= eta, NotReady(eta));
+        require(block.timestamp <= eta + GRACE, Expired(eta + GRACE));
         delete queued[multisig][hash];
         IMultisig(multisig).execute(target, value, data, "");
         emit Executed(multisig, hash, nonce);
     }
 
-    /// @dev Cancels an entry in this module's queue. Immediate: at threshold
-    /// hash-based signatures over a cancel digest, or when called by the
-    /// wallet itself. Refuses an entry that is not queued, so a late cancel
-    /// fails loudly instead of reading as a success.
-    function cancel(address multisig, bytes32 hash, Sig[] calldata sigs, bytes calldata ecdsa) public {
-        require(queued[multisig][hash] != 0, NotQueued());
-        if (msg.sender != multisig) _authorize(multisig, getCancelHash(multisig, hash), sigs, ecdsa);
-        delete queued[multisig][hash];
-        emit Cancelled(multisig, hash);
+    /// @dev Cancels entries in this module's queue, immediately, at threshold.
+    /// Always verifies (and burns); entries already released or cancelled are
+    /// skipped. Returns how many were cancelled.
+    function cancel(address multisig, bytes32[] calldata hashes, Sig[] calldata sigs, bytes calldata ecdsa)
+        public
+        returns (uint256 cancelled)
+    {
+        require(hashes.length != 0, NotQueued());
+        _authorize(multisig, getCancelHash(multisig, hashes, configs[multisig].epoch), sigs, ecdsa);
+        for (uint256 i; i != hashes.length; ++i) {
+            bytes32 h = hashes[i];
+            if (queued[multisig][h] != 0) {
+                delete queued[multisig][h];
+                emit Cancelled(multisig, h);
+                ++cancelled;
+            }
+        }
     }
 
-    /// @dev Cancels an entry in the WALLET's own timelock queue, immediately,
-    /// at threshold hash-based signatures. Without it the only route to the
-    /// wallet's `cancelQueued` would be `execute`, which waits at least the
-    /// wallet's delay — so a transaction queued there by the ECDSA owners
-    /// (before lockdown, or by whoever holds their keys) would always mature
-    /// first. Calls nothing but `cancelQueued`.
-    function cancelWallet(address multisig, bytes32 txHash, Sig[] calldata sigs, bytes calldata ecdsa) public {
-        require(IMultisigTimelock(multisig).queued(txHash) != 0, NotQueued());
-        _authorize(multisig, getCancelWalletHash(multisig, txHash), sigs, ecdsa);
-        IMultisig(multisig).execute(multisig, 0, abi.encodeCall(IMultisig.cancelQueued, (txHash)), "");
-        emit WalletCancelled(multisig, txHash);
+    /// @dev Cancels entries in the WALLET's own timelock queue, immediately,
+    /// at threshold — the brake against transactions the ECDSA owners queued
+    /// there (before lockdown, or by whoever holds their keys), which would
+    /// otherwise mature before anything routed through `execute`. Many entries
+    /// per bundle; ones already gone are skipped. Calls nothing on the wallet
+    /// but `cancelQueued` (through one `batch`, which bumps its nonce once).
+    function cancelWallet(address multisig, bytes32[] calldata txHashes, Sig[] calldata sigs, bytes calldata ecdsa)
+        public
+        returns (uint256 cancelled)
+    {
+        require(txHashes.length != 0, NotQueued());
+        _authorize(multisig, getCancelWalletHash(multisig, txHashes, configs[multisig].epoch), sigs, ecdsa);
+        uint256 len = txHashes.length;
+        bytes[] memory datas = new bytes[](len);
+        for (uint256 i; i != len; ++i) {
+            bytes32 h = txHashes[i];
+            if (IMultisigView(multisig).queued(h) != 0) {
+                datas[cancelled++] = abi.encodeCall(IMultisig.cancelQueued, (h));
+                emit WalletCancelled(multisig, h);
+            }
+        }
+        if (cancelled != 0) _walletBatch(multisig, datas, cancelled);
+    }
+
+    /// @dev Locks the wallet down IMMEDIATELY at threshold: this module becomes
+    /// its sole owner (threshold 1) and every current owner is removed, so the
+    /// wallet's ECDSA path cannot act again. It moves no funds, and anything
+    /// that does still waits out the wallet's timelock. Consumes the nonce.
+    /// Already-queued wallet entries are not touched — clear them with
+    /// `cancelWallet`.
+    function lockWallet(address multisig, Sig[] calldata sigs, bytes calldata ecdsa) public {
+        require(!IMultisig(multisig).isOwner(address(this)), AlreadyLocked());
+        uint32 n = _useNonce(multisig);
+        _authorize(multisig, getLockHash(multisig, n, configs[multisig].epoch), sigs, ecdsa);
+        address[] memory owners = IMultisigView(multisig).getOwners();
+        uint256 len = owners.length;
+        bytes[] memory datas = new bytes[](len + 2);
+        datas[0] = abi.encodeCall(IMultisigOwners.addOwner, (address(this)));
+        datas[1] = abi.encodeCall(IMultisigOwners.setThreshold, (1));
+        // addOwner puts this module at the head, so each owner, removed in
+        // list order, follows it.
+        for (uint256 i; i != len; ++i) {
+            datas[2 + i] = abi.encodeCall(IMultisigOwners.removeOwner, (address(this), owners[i]));
+        }
+        _walletBatch(multisig, datas, len + 2);
+        emit WalletLocked(multisig, len);
+    }
+
+    /// @dev Runs the first `count` calls of `datas` on the wallet itself, in
+    /// one `batch`, through the executor bypass.
+    function _walletBatch(address multisig, bytes[] memory datas, uint256 count) internal {
+        assembly ("memory-safe") {
+            mstore(datas, count)
+        }
+        address[] memory targets = new address[](count);
+        for (uint256 i; i != count; ++i) {
+            targets[i] = multisig;
+        }
+        IMultisig(multisig)
+            .execute(multisig, 0, abi.encodeCall(IMultisigOwners.batch, (targets, new uint256[](count), datas)), "");
     }
 
     // ───────── Views ─────────
@@ -257,39 +381,57 @@ contract PQExecutor {
         );
     }
 
-    function getExecuteHash(address multisig, address target, uint256 value, bytes calldata data, uint32 nonce)
+    function _typed(bytes32 structHash) internal view returns (bytes32) {
+        return keccak256(abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR(), structHash));
+    }
+
+    function getExecuteHash(
+        address multisig,
+        address target,
+        uint256 value,
+        bytes calldata data,
+        uint32 nonce,
+        uint32 epoch,
+        uint48 deadline
+    ) public view returns (bytes32) {
+        return _executeHash(multisig, target, value, keccak256(data), nonce, epoch, deadline);
+    }
+
+    function _executeHash(
+        address multisig,
+        address target,
+        uint256 value,
+        bytes32 dataHash,
+        uint32 nonce,
+        uint32 epoch,
+        uint48 deadline
+    ) internal view returns (bytes32) {
+        return _typed(
+            keccak256(abi.encode(EXECUTE_TYPEHASH, multisig, target, value, dataHash, nonce, epoch, deadline))
+        );
+    }
+
+    function getCancelHash(address multisig, bytes32[] calldata hashes, uint32 epoch) public view returns (bytes32) {
+        return _typed(keccak256(abi.encode(CANCEL_TYPEHASH, multisig, keccak256(abi.encodePacked(hashes)), epoch)));
+    }
+
+    function getCancelWalletHash(address multisig, bytes32[] calldata txHashes, uint32 epoch)
         public
         view
         returns (bytes32)
     {
-        return keccak256(
-            abi.encodePacked(
-                "\x19\x01",
-                DOMAIN_SEPARATOR(),
-                keccak256(abi.encode(EXECUTE_TYPEHASH, multisig, target, value, keccak256(data), nonce))
-            )
+        return _typed(
+            keccak256(abi.encode(CANCEL_WALLET_TYPEHASH, multisig, keccak256(abi.encodePacked(txHashes)), epoch))
         );
     }
 
-    function getCancelHash(address multisig, bytes32 hash) public view returns (bytes32) {
-        return keccak256(
-            abi.encodePacked("\x19\x01", DOMAIN_SEPARATOR(), keccak256(abi.encode(CANCEL_TYPEHASH, multisig, hash)))
-        );
+    function getLockHash(address multisig, uint32 nonce, uint32 epoch) public view returns (bytes32) {
+        return _typed(keccak256(abi.encode(LOCK_TYPEHASH, multisig, nonce, epoch)));
     }
 
-    /// @dev The delay `execute` applies: the longer of the module's and the wallet's.
+    /// @dev The delay `execute` applies: the wallet's own, read at queue time.
     function effectiveDelay(address multisig) public view returns (uint256) {
-        uint256 own = configs[multisig].delay;
-        uint256 wallet = IMultisigTimelock(multisig).delay();
-        return own > wallet ? own : wallet;
-    }
-
-    function getCancelWalletHash(address multisig, bytes32 txHash) public view returns (bytes32) {
-        return keccak256(
-            abi.encodePacked(
-                "\x19\x01", DOMAIN_SEPARATOR(), keccak256(abi.encode(CANCEL_WALLET_TYPEHASH, multisig, txHash))
-            )
-        );
+        return IMultisigView(multisig).delay();
     }
 
     function getKeys(address multisig) public view returns (Key[] memory) {
@@ -300,9 +442,9 @@ contract PQExecutor {
         return _ecdsaSigners[multisig];
     }
 
-    /// @dev Whether a stateful key's one-time index has been burned on chain.
-    /// A false answer does NOT make an index safe to sign with — signatures
-    /// that never reached the chain are invisible here.
+    /// @dev Whether a stateful key's one-time index has been burned on THIS
+    /// chain. A false answer does NOT make an index safe to sign with —
+    /// signatures that never reached the chain are invisible here.
     function isUsed(bytes32 id, uint256 index) public view returns (bool) {
         return _used[id][index >> 8] & (1 << (index & 0xFF)) != 0;
     }

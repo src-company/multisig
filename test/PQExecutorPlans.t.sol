@@ -35,7 +35,7 @@ contract PQExecutorPlansTest is Test {
         uint256[] memory values = new uint256[](n);
         bytes[] memory datas = new bytes[](n);
         targets[0] = executor;
-        datas[0] = abi.encodeCall(PQExecutor.configure, (sortedKeys, threshold, 0, ecdsaSorted, ecdsaThreshold));
+        datas[0] = abi.encodeCall(PQExecutor.configure, (sortedKeys, threshold, ecdsaSorted, ecdsaThreshold));
         for (uint256 i = 1; i < n; ++i) {
             targets[i] = wallet;
         }
@@ -105,7 +105,7 @@ contract PQExecutorPlansTest is Test {
         address[] memory one = new address[](1);
         one[0] = executor;
         bytes[] memory datas = new bytes[](1);
-        datas[0] = abi.encodeCall(PQExecutor.configure, (_fixtureKeys(), 2, 0, _fixtureEcdsa(), uint16(2)));
+        datas[0] = abi.encodeCall(PQExecutor.configure, (_fixtureKeys(), 2, _fixtureEcdsa(), uint16(2)));
         bytes memory created = abi.encodeCall(
             MultisigFactory.createWithCalls,
             (
@@ -122,16 +122,26 @@ contract PQExecutorPlansTest is Test {
         assertEq(keccak256(created), keccak256(vm.parseJsonBytes(json, ".newWallet")));
     }
 
-    function test_plans_digestMatchesJsClient() public {
+    function test_plans_digestsMatchJsClient() public {
         json = vm.readFile("test/fixtures/pqexec-plans.json");
         address executor = vm.parseJsonAddress(json, ".scenario.executor");
+        address wallet = vm.parseJsonAddress(json, ".scenario.wallet");
         vm.etch(executor, address(new PQExecutor()).code);
         vm.chainId(31337);
+        PQExecutor x = PQExecutor(executor);
+        bytes32 d = x.getExecuteHash(wallet, address(0xdead), 1, hex"1234", 3, 2, 1900000000);
+        assertEq(d, vm.parseJsonBytes32(json, ".executeDigest"), "execute");
+        bytes32[] memory pending = vm.parseJsonBytes32Array(json, ".scenario.pending");
+        bytes32[] memory both = new bytes32[](pending.length + 1);
+        for (uint256 i; i < pending.length; ++i) {
+            both[i] = pending[i];
+        }
+        both[pending.length] = d;
+        assertEq(x.getCancelHash(wallet, both, 2), vm.parseJsonBytes32(json, ".cancelDigest"), "cancel");
         assertEq(
-            PQExecutor(executor)
-                .getExecuteHash(vm.parseJsonAddress(json, ".scenario.wallet"), address(0xdead), 1, hex"1234", 3),
-            vm.parseJsonBytes32(json, ".executeDigest")
+            x.getCancelWalletHash(wallet, pending, 2), vm.parseJsonBytes32(json, ".cancelWalletDigest"), "cancelWallet"
         );
+        assertEq(x.getLockHash(wallet, 3, 2), vm.parseJsonBytes32(json, ".lockDigest"), "lock");
     }
 
     // ───────── The plans work on real wallets ─────────
@@ -199,6 +209,16 @@ contract PQExecutorPlansTest is Test {
     /// @dev Both halves move funds; either alone does not; the old ECDSA path
     /// through the wallet is closed.
     function _assertSafePosture(Multisig w, uint256 leaf) internal {
+        _assertLocked(w);
+        (, uint32 n, uint32 ep,) = pq.configs(address(w));
+        bytes32 d = pq.getExecuteHash(address(w), address(sink), 1, "", n, ep, type(uint48).max);
+        PQExecutor.Sig[] memory s = _pqSigs(d, leaf);
+        bytes memory e = _ownerSigs(d);
+        _assertHalvesRefused(w, s, e);
+        _assertBothMove(w, s, e, n, ep);
+    }
+
+    function _assertLocked(Multisig w) internal {
         assertEq(w.executor(), address(pq));
         address[] memory o = w.getOwners();
         assertEq(o.length, 1);
@@ -207,28 +227,25 @@ contract PQExecutorPlansTest is Test {
         (uint16 t,,, uint16 et) = pq.configs(address(w));
         assertEq(t, 2);
         assertEq(et, 2);
-
-        bytes32 wd = w.getTransactionHash(address(sink), 1, "", w.nonce());
-        bytes memory walletSigs = _ownerSigs(wd);
+        bytes memory walletSigs = _ownerSigs(w.getTransactionHash(address(sink), 1, "", w.nonce()));
         vm.expectRevert(Multisig.InvalidSig.selector);
         w.execute(address(sink), 1, "", walletSigs);
+    }
 
-        (,, uint32 n,) = pq.configs(address(w));
-        bytes32 d = pq.getExecuteHash(address(w), address(sink), 1, "", n);
-        PQExecutor.Sig[] memory s = _pqSigs(d, leaf);
-        bytes memory e = _ownerSigs(d);
-        PQExecutor.Sig[] memory none;
+    function _assertHalvesRefused(Multisig w, PQExecutor.Sig[] memory s, bytes memory e) internal {
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", s, "");
+        pq.execute(address(w), address(sink), 1, "", type(uint48).max, s, "");
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", none, e);
+        pq.execute(address(w), address(sink), 1, "", type(uint48).max, new PQExecutor.Sig[](0), e);
+    }
 
+    function _assertBothMove(Multisig w, PQExecutor.Sig[] memory s, bytes memory e, uint32 n, uint32 ep) internal {
         uint256 before = address(sink).balance;
         uint256 delay = pq.effectiveDelay(address(w));
-        pq.execute(address(w), address(sink), 1, "", s, e);
+        pq.execute(address(w), address(sink), 1, "", type(uint48).max, s, e);
         if (delay != 0) {
             vm.warp(block.timestamp + delay);
-            pq.executeQueued(address(w), address(sink), 1, "", n);
+            pq.executeQueued(address(w), address(sink), 1, "", n, ep, type(uint48).max);
         }
         assertEq(address(sink).balance, before + 1);
     }
@@ -262,7 +279,7 @@ contract PQExecutorPlansTest is Test {
         one[0] = address(pq);
         uint256[] memory zero = new uint256[](1);
         bytes[] memory datas = new bytes[](1);
-        datas[0] = abi.encodeCall(PQExecutor.configure, (_keys(), 2, 0, _owners(), uint16(2)));
+        datas[0] = abi.encodeCall(PQExecutor.configure, (_keys(), 2, _owners(), uint16(2)));
         Multisig w = Multisig(payable(factory.createWithCalls(one, 0, 1, address(pq), 2, one, zero, datas)));
         vm.deal(address(w), 1 ether);
         _assertSafePosture(w, 0);
