@@ -70,7 +70,7 @@ function sign(hash, key = 1n) {
 const FIELDS = {
   execute: { kind: 'execute', nonce: 5, epoch: 2, deadline: DEADLINE, target: TARGET,
     value: '900719925474099312345', call_data: '0xa9059cbb' + '00'.repeat(64) },
-  lock: { kind: 'lock', nonce: 5, epoch: 2 },
+  lock: { kind: 'lock', epoch: 2, deadline: DEADLINE, hashes: [] },
   cancel: { kind: 'cancel', epoch: 2, hashes: HASHES },
   cancelWallet: { kind: 'cancelWallet', epoch: 2, hashes: HASHES },
 };
@@ -81,7 +81,7 @@ function clientDigest(f, { chainId = CHAIN, executor = EXECUTOR, multisig = VAUL
   switch (f.kind) {
     case 'execute': return PQExec.executeDigest({ ...base, target: f.target, value: f.value, data: f.call_data,
       nonce: f.nonce, epoch: f.epoch, deadline: f.deadline });
-    case 'lock': return PQExec.lockDigest({ ...base, nonce: f.nonce, epoch: f.epoch });
+    case 'lock': return PQExec.lockDigest({ ...base, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
     case 'cancel': return PQExec.cancelDigest({ ...base, hashes: f.hashes, epoch: f.epoch });
     case 'cancelWallet': return PQExec.cancelWalletDigest({ ...base, txHashes: f.hashes, epoch: f.epoch });
   }
@@ -225,7 +225,7 @@ test('the proposal epoch must be the wallet current epoch', async () => {
 
 test('a nonce behind the module, or more than 64 ahead, is refused', async () => {
   for (const [nonce, status] of [[4, 409], [5, 200], [69, 200], [70, 409]]) {
-    for (const kind of ['execute', 'lock']) {
+    for (const kind of ['execute']) {
       const f = { ...FIELDS[kind], nonce };
       const res = await request(body(f, pqSig()), backend({}, { fields: f }));
       assert.equal(res.status, status, `${kind} nonce ${nonce}: ${res.body}`);
@@ -268,7 +268,7 @@ test('a wallet whose executor is not the configured PQExecutor is refused', asyn
 
 test('an unconfigured wallet (threshold 0) is refused', async () => {
   const deps = backend({ readPQState: async () => ({ block: '0x1', executor: EXECUTOR, threshold: 0, nonce: 0, epoch: 0, ecdsaThreshold: 0, keys: [] }) });
-  const f = { ...FIELDS.lock, nonce: 0, epoch: 0 };
+  const f = { ...FIELDS.lock, epoch: 0 };
   assert.equal((await request(body(f, pqSig(SLH_SIG, 0)), deps)).status, 409);
 });
 
@@ -300,7 +300,7 @@ test('an ECDSA signer outside the hybrid set is refused', async () => {
   assert.match(res.body, /ECDSA signer set/);
   assert.equal(deps.calls.ecdsa[0].who, address(3n));
   // A signature over other fields recovers to a stranger.
-  const other = { ...f, nonce: 6 };
+  const other = { ...f, deadline: f.deadline + 1 };
   assert.equal((await request(body(other, ecdsaSig(f)), backend({}, { fields: other }))).status, 403);
 });
 
@@ -335,13 +335,16 @@ test('caller-supplied digest, signer, proposer and function name are ignored', a
 test('fields of another kind, missing fields and bad shapes are refused before any read', async () => {
   const bad = [
     { ...FIELDS.execute, hashes: HASHES },
-    { ...FIELDS.lock, deadline: DEADLINE },
+    { ...FIELDS.lock, nonce: 5 },
     { ...FIELDS.lock, target: TARGET },
     { ...FIELDS.cancel, nonce: 5 },
     { ...FIELDS.cancelWallet, call_data: '0x' },
     { ...FIELDS.execute, call_data: undefined },
     { ...FIELDS.execute, deadline: undefined },
-    { ...FIELDS.lock, nonce: undefined },
+    { ...FIELDS.lock, deadline: undefined },
+    { ...FIELDS.lock, hashes: undefined },
+    { ...FIELDS.lock, hashes: [HASHES[0], HASHES[0]] },
+    { ...FIELDS.cancelWallet, hashes: HASHES.slice().reverse() },
     { ...FIELDS.cancel, hashes: undefined },
     { ...FIELDS.cancel, hashes: [] },
     { ...FIELDS.cancel, hashes: Array(65).fill(HASHES[0]) },
@@ -376,7 +379,7 @@ test('fields of another kind, missing fields and bad shapes are refused before a
     assert.equal(res.status, 400, JSON.stringify(extra).slice(0, 80));
   }
   // Null for another kind's field is treated as absent.
-  const ok = await request(body({ ...FIELDS.lock, hashes: null, target: null }, pqSig()), backend({}, { fields: FIELDS.lock }));
+  const ok = await request(body({ ...FIELDS.lock, nonce: null, target: null }, pqSig()), backend({}, { fields: FIELDS.lock }));
   assert.equal(ok.status, 200, ok.body);
 });
 
@@ -483,7 +486,7 @@ test('readPQState reads executor, configs and keys at one block from the configu
       const [{ to, data }] = params;
       if (to === VAULT && data === iface.encodeFunctionData('executor', [])) result = coder.encode(['address'], [EXECUTOR]);
       else if (data === pqIface.encodeFunctionData('configs', [VAULT])) result = pqIface.encodeFunctionResult('configs', [2, 5, 3, 1]);
-      else if (data === pqIface.encodeFunctionData('getKeys', [VAULT])) result = pqIface.encodeFunctionResult('getKeys', [KEYS.map(k => [k.verifier, k.id, k.publicKey])]);
+      else if (data === pqIface.encodeFunctionData('getKeys', [VAULT])) result = pqIface.encodeFunctionResult('getKeys', [KEYS.map(k => [k.verifier, k.id, k.publicKey, '0x' + '00'.repeat(32)])]);
       else if (data.startsWith(pqIface.getFunction('verify').selector)) {
         const [, digest] = pqIface.decodeFunctionData('verify', data);
         return { ok: true, text: async () => JSON.stringify(digest === '0x' + '00'.repeat(32)
@@ -554,4 +557,15 @@ test('verifyPQSignature and verifyPQProposal are usable directly with an injecte
   await assert.rejects(verifyPQSignature({ proposal_id: PROPOSAL_ID, signature: pqSig() }, backend(), late), /deadline/);
   const w = await verifyPQSignature({ proposal_id: PROPOSAL_ID, signature: pqSig() }, backend(), NOW);
   assert.equal(w.fn, 'put_pq_signature');
+});
+
+test('a lock lists ascending wallet-queue entries (possibly none) and carries a deadline', async () => {
+  const sorted = HASHES.slice().sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
+  for (const hashes of [[], sorted]) {
+    const f = { ...FIELDS.lock, hashes };
+    const res = await request(body(f, pqSig()), backend({}, { fields: f }));
+    assert.equal(res.status, 200, res.body);
+  }
+  const past = { ...FIELDS.lock, deadline: Math.floor(Date.now() / 1000) - 1 };
+  assert.equal((await request(body(past, pqSig()), backend({}, { fields: past }))).status, 409);
 });

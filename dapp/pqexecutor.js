@@ -28,7 +28,7 @@
   'use strict';
 
   const KEY_TUPLE = 'tuple(address verifier, bytes publicKey)';
-  const STORED_KEY_TUPLE = 'tuple(address verifier, bytes32 id, bytes publicKey)';
+  const STORED_KEY_TUPLE = 'tuple(address verifier, bytes32 id, bytes publicKey, bytes32 codehash)';
   const SIG_TUPLE = 'tuple(uint256 key, bytes signature)';
 
   const ABI = [
@@ -37,8 +37,11 @@
     'function executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline)',
     'function cancel(address multisig, bytes32[] hashes, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
     'function cancelWallet(address multisig, bytes32[] txHashes, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
-    'function lockWallet(address multisig, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
-    'function lockSelf()',
+    'function lockWallet(address multisig, bytes32[] txHashes, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function lockSelf(bytes32[] txHashes)',
+    'function approveWallet(address multisig, bytes32 hash, bool ok, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function deconfigure()',
+    'function queuedUntil(address multisig, bytes32 hash) view returns (uint256)',
     'function approveEcdsa(address multisig, bytes32 hash, bool ok)',
     'function ecdsaApproved(address multisig, address signer, bytes32 hash) view returns (bool)',
     'function effectiveDelay(address multisig) view returns (uint256)',
@@ -53,7 +56,8 @@
     'function getExecuteHash(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline) view returns (bytes32)',
     'function getCancelHash(address multisig, bytes32[] hashes, uint32 epoch) view returns (bytes32)',
     'function getCancelWalletHash(address multisig, bytes32[] txHashes, uint32 epoch) view returns (bytes32)',
-    'function getLockHash(address multisig, uint32 nonce, uint32 epoch) view returns (bytes32)',
+    'function getLockHash(address multisig, bytes32[] txHashes, uint32 epoch, uint48 deadline) view returns (bytes32)',
+    'function getApproveWalletHash(address multisig, bytes32 hash, bool ok, uint32 nonce, uint32 epoch, uint48 deadline) view returns (bytes32)',
     'event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 epoch)',
     'event HybridConfigured(address indexed multisig, uint256 signers, uint16 ecdsaThreshold)',
     'event Executed(address indexed multisig, bytes32 indexed hash, uint32 nonce)',
@@ -61,6 +65,7 @@
     'event Cancelled(address indexed multisig, bytes32 indexed hash)',
     'event WalletCancelled(address indexed multisig, bytes32 indexed txHash)',
     'event WalletLocked(address indexed multisig, uint256 ownersRemoved)',
+    'event WalletApproved(address indexed multisig, bytes32 indexed hash, bool ok)',
   ];
 
   // The wallet functions the plans call (src/Multisig.sol).
@@ -196,16 +201,26 @@
     };
   }
 
-  /** Typed data for PQExecutor.lockWallet (immediate lockdown; consumes the nonce). */
+  /**
+   * Typed data for PQExecutor.lockWallet: immediate lockdown that also cancels
+   * the listed wallet-queue entries (strictly ascending). No nonce; a deadline.
+   */
   function lockTypedData(p) {
     return {
       domain: domain(p.chainId, p.executor),
       types: { PQLockWallet: [
-        { name: 'multisig', type: 'address' }, { name: 'nonce', type: 'uint32' }, { name: 'epoch', type: 'uint32' },
+        { name: 'multisig', type: 'address' }, { name: 'txHashes', type: 'bytes32[]' },
+        { name: 'epoch', type: 'uint32' }, { name: 'deadline', type: 'uint48' },
       ] },
       primaryType: 'PQLockWallet',
-      message: { multisig: p.multisig, nonce: p.nonce, epoch: p.epoch },
+      message: { multisig: p.multisig, txHashes: p.txHashes, epoch: p.epoch, deadline: p.deadline },
     };
+  }
+
+  /** Strictly ascending, de-duplicated copy of a hash list, as the contract requires. */
+  function ascending(hashes) {
+    const out = [...new Set((hashes || []).map((h) => String(h).toLowerCase()))];
+    return out.sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
   }
 
   function hashTyped(t) {
@@ -293,9 +308,9 @@
     call(p.wallet, w.encodeFunctionData('setExecutor', [p.executor]));
     // The executor locks the wallet from LIVE state (it reads getOwners()
     // itself), so an owner list left short in this proposal cannot leave
-    // anyone behind with sole ECDSA control.
-    call(p.executor, x.encodeFunctionData('lockSelf', []));
-    for (const h of p.pending || []) call(p.wallet, w.encodeFunctionData('cancelQueued', [h]));
+    // anyone behind with sole ECDSA control — and cancels the pending
+    // wallet-queue entries in the same call.
+    call(p.executor, x.encodeFunctionData('lockSelf', [ascending(p.pending)]));
     return {
       to: p.wallet,
       value: 0,
@@ -418,7 +433,7 @@
         });
       case 'cancel': return cancelTypedData({ ...base, hashes: row.hashes });
       case 'cancelWallet': return cancelWalletTypedData({ ...base, txHashes: row.hashes });
-      case 'lock': return lockTypedData({ ...base, nonce: Number(row.nonce) });
+      case 'lock': return lockTypedData({ ...base, txHashes: row.hashes || [], deadline: Number(row.deadline) });
       default: throw new Error('PQExec: unknown proposal kind');
     }
   }
@@ -497,7 +512,7 @@
         return iface.encodeFunctionData('execute', [multisig, row.target, String(row.value), row.call_data, Number(row.deadline), bundle.sigs, bundle.ecdsa]);
       case 'cancel': return iface.encodeFunctionData('cancel', [multisig, row.hashes, bundle.sigs, bundle.ecdsa]);
       case 'cancelWallet': return iface.encodeFunctionData('cancelWallet', [multisig, row.hashes, bundle.sigs, bundle.ecdsa]);
-      case 'lock': return iface.encodeFunctionData('lockWallet', [multisig, bundle.sigs, bundle.ecdsa]);
+      case 'lock': return iface.encodeFunctionData('lockWallet', [multisig, row.hashes || [], Number(row.deadline), bundle.sigs, bundle.ecdsa]);
       default: throw new Error('PQExec: unknown proposal kind');
     }
   }
@@ -520,6 +535,6 @@
     packEcdsa: (entries) => root.HashSig.packEcdsa(entries),
     safeDefaultNewWallet, safeDefaultUpgrade, walletSalt,
     DEPLOYMENTS, deployment, PQ_KEY_TYPES, keyAttestationTypedData, verifyKeyAttestation, upgradeFromRegistry,
-    proposalTypedData, proposalDigest, verifiedSignatures, bundleFrom, submitData, executeQueuedData,
+    proposalTypedData, proposalDigest, verifiedSignatures, bundleFrom, submitData, executeQueuedData, ascending,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

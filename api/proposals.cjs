@@ -264,7 +264,8 @@ const PQ_CANCEL_WALLET_TYPES = { PQCancelWallet: [
   { name: 'multisig', type: 'address' }, { name: 'txHashes', type: 'bytes32[]' }, { name: 'epoch', type: 'uint32' },
 ] };
 const PQ_LOCK_TYPES = { PQLockWallet: [
-  { name: 'multisig', type: 'address' }, { name: 'nonce', type: 'uint32' }, { name: 'epoch', type: 'uint32' },
+  { name: 'multisig', type: 'address' }, { name: 'txHashes', type: 'bytes32[]' },
+  { name: 'epoch', type: 'uint32' }, { name: 'deadline', type: 'uint48' },
 ] };
 // The PQExecutor this service will admit proposals for, per chain. A wallet
 // whose executor() is anything else is refused, and nothing it says is used:
@@ -285,14 +286,14 @@ const PQ_ROUTES = ['/pq-proposal', '/pq-signature'];
 // Proposal-field names per kind, so a field belonging to another kind is refused.
 const PQ_KIND_FIELDS = {
   execute: ['nonce', 'deadline', 'target', 'value', 'call_data'],
-  lock: ['nonce'],
+  lock: ['deadline', 'hashes'],
   cancel: ['hashes'],
   cancelWallet: ['hashes'],
 };
 const PQ_ALL_FIELDS = ['nonce', 'deadline', 'target', 'value', 'call_data', 'hashes'];
 const pqIface = new ethers.Interface([
   'function configs(address multisig) view returns (uint16 threshold, uint32 nonce, uint32 epoch, uint16 ecdsaThreshold)',
-  'function getKeys(address multisig) view returns (tuple(address verifier, bytes32 id, bytes publicKey)[])',
+  'function getKeys(address multisig) view returns (tuple(address verifier, bytes32 id, bytes publicKey, bytes32 codehash)[])',
   'function isEcdsaSigner(address multisig, address signer) view returns (bool)',
   'function verify(bytes publicKey, bytes32 digest, bytes signature) view returns (bool ok, uint256 oneTime)',
 ]);
@@ -310,12 +311,15 @@ function pqFields(src) {
   const u32 = v => Number.isInteger(v) && v >= 0 && v <= 2147483647;
   check(u32(src.epoch), 'Invalid epoch');
   const out = { kind, epoch: src.epoch, nonce: null, deadline: null, target: null, value: null, call_data: null, hashes: null };
-  if (kind === 'execute' || kind === 'lock') {
+  if (kind === 'execute') {
     check(u32(src.nonce), 'Invalid nonce');
     out.nonce = src.nonce;
   }
-  if (kind === 'execute') {
+  if (kind === 'execute' || kind === 'lock') {
     check(Number.isInteger(src.deadline) && src.deadline > 0 && src.deadline < 2 ** 48, 'Invalid deadline');
+    out.deadline = src.deadline;
+  }
+  if (kind === 'execute') {
     check(typeof src.target === 'string' && /^0x[0-9a-f]{40}$/i.test(src.target), 'Invalid target');
     // A decimal string. A stored row's small value can come back from PostgREST
     // as a JSON number (see parsePgJson), which is exact below 2^53.
@@ -324,12 +328,20 @@ function pqFields(src) {
     check(typeof value === 'string' && /^(0|[1-9][0-9]{0,77})$/.test(value), 'Value must be an integer string');
     check(BigInt(value) < (1n << 256n), 'Value exceeds uint256');
     check(typeof src.call_data === 'string' && /^0x([0-9a-f]{2})*$/i.test(src.call_data) && src.call_data.length <= 65536, 'Invalid calldata');
-    Object.assign(out, { deadline: src.deadline, target: src.target.toLowerCase(), value, call_data: src.call_data.toLowerCase() });
+    Object.assign(out, { target: src.target.toLowerCase(), value, call_data: src.call_data.toLowerCase() });
   }
-  if (kind === 'cancel' || kind === 'cancelWallet') {
-    check(Array.isArray(src.hashes) && src.hashes.length >= 1 && src.hashes.length <= 64
+  if (kind === 'cancel' || kind === 'cancelWallet' || kind === 'lock') {
+    // A lock may list no wallet-queue entries; a cancel lists at least one.
+    const min = kind === 'lock' ? 0 : 1;
+    check(Array.isArray(src.hashes) && src.hashes.length >= min && src.hashes.length <= 64
       && src.hashes.every(h => typeof h === 'string' && /^0x[0-9a-f]{64}$/i.test(h)), 'Invalid hashes');
     out.hashes = src.hashes.map(h => h.toLowerCase());
+    // The contract requires the wallet-queue lists strictly ascending.
+    if (kind !== 'cancel') {
+      for (let i = 1; i < out.hashes.length; i++) {
+        check(BigInt(out.hashes[i]) > BigInt(out.hashes[i - 1]), 'Hashes must be strictly ascending');
+      }
+    }
   }
   return out;
 }
@@ -343,7 +355,7 @@ function pqDigest(f, chainId, executor, multisig) {
       multisig, target: f.target, value: f.value, data: f.call_data, nonce: f.nonce, epoch: f.epoch, deadline: f.deadline });
     case 'cancel': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_TYPES, { multisig, hashes: f.hashes, epoch: f.epoch });
     case 'cancelWallet': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_WALLET_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch });
-    case 'lock': return ethers.TypedDataEncoder.hash(domain, PQ_LOCK_TYPES, { multisig, nonce: f.nonce, epoch: f.epoch });
+    case 'lock': return ethers.TypedDataEncoder.hash(domain, PQ_LOCK_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
   }
   throw new RequestError(400, 'Unsupported proposal kind');
 }

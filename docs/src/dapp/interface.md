@@ -341,8 +341,8 @@ The flow, in this first phase:
    - configures the executor in hybrid mode, so every later action needs both
      the owners' post-quantum keys and their current wallets;
    - installs it;
-   - locks the vault down (`lockSelf`, which reads the live owner list);
-   - cancels whatever is pending in the vault's own queue.
+   - locks the vault down and, in the same step, cancels whatever is pending
+     in the vault's own queue (`lockSelf`, which reads the live owner list).
 
 Keys read back from the database are re-verified in the browser before they
 go into a proposal, so a stored row cannot substitute anyone's key for an
@@ -380,7 +380,9 @@ operate it.
   - **Propose cancel** stops a queued entry, as an immediate brake once
     signed.
   - **Propose lock now** appears if the executor is installed but the vault
-    is not yet locked down.
+    is not yet locked down. The lock lists every entry pending in the vault's
+    own queue and cancels them in the same transaction. It is valid for seven
+    days.
   - **Propose cancelling them** clears entries still waiting in the vault's
     own queue.
 

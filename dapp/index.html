@@ -11388,7 +11388,10 @@ async function pqLoadOperating(v, dep) {
       else if (Number(r.nonce) < state.nonce) p.status = 'closed';
       else if (Number(r.deadline) < now) p.status = 'expired';
     } else if (r.kind === 'lock') {
-      if (Number(r.nonce) < state.nonce) p.status = 'closed';
+      // A lock carries no nonce: it is done once the executor is the sole owner.
+      const owners = await ms.getOwners();
+      if (owners.length === 1 && owners[0].toLowerCase() === String(dep.executor).toLowerCase()) p.status = 'closed';
+      else if (Number(r.deadline) < now) p.status = 'expired';
     } else {
       const reader = r.kind === 'cancel' ? (h => x.queued(v.address, h)) : (h => ms.queued(h));
       const live = await Promise.all((r.hashes || []).map(reader));
@@ -11431,7 +11434,7 @@ async function pqSignAndPost(w, v, dep, st, row, proposalId, description) {
   if (!id) {
     const fields = { kind: row.kind, epoch: Number(row.epoch) };
     if (row.kind === 'execute') Object.assign(fields, { nonce: Number(row.nonce), deadline: Number(row.deadline), target: row.target, value: String(row.value), call_data: row.call_data });
-    if (row.kind === 'lock') fields.nonce = Number(row.nonce);
+    if (row.kind === 'lock') Object.assign(fields, { deadline: Number(row.deadline), hashes: row.hashes });
     if (row.kind === 'cancel' || row.kind === 'cancelWallet') fields.hashes = row.hashes;
     id = (await post('pq-proposal', { wallet_id: v.dbId, ...fields, description: description || null, signature: { kind: 'pq', key_index: keyIndex, signature: pqSig } })).id;
   } else {
@@ -11517,7 +11520,9 @@ async function prodPQCancel(kind, hashes) {
   const w = requireSigner(); if (!w) return;
   const c = pqContext(); if (!c || !requireVaultRecord(c.v)) return;
   if (!hashes || !hashes.length) return;
-  const row = { kind, epoch: c.st.op.state.epoch, hashes: hashes.map(h => String(h).toLowerCase()) };
+  // The vault-queue list must be strictly ascending (the contract checks it).
+  const list = kind === 'cancelWallet' ? window.PQExec.ascending(hashes) : hashes.map(h => String(h).toLowerCase());
+  const row = { kind, epoch: c.st.op.state.epoch, hashes: list };
   try { if (await pqSignAndPost(w, c.v, c.dep, c.st, row, null, kind === 'cancel' ? 'CANCEL QUEUED' : 'CANCEL PENDING VAULT ENTRIES')) flash('CANCEL PROPOSED — SUBMIT IT ONCE SIGNED'); }
   catch (e) { console.error(e); flash(e.shortMessage || e.message || 'FAILED'); }
   await pqRefresh(c.v);
@@ -11530,7 +11535,8 @@ async function prodPQLock() {
   const w = requireSigner(); if (!w) return;
   const c = pqContext(); if (!c || !requireVaultRecord(c.v)) return;
   const s = c.st.op.state;
-  try { if (await pqSignAndPost(w, c.v, c.dep, c.st, { kind: 'lock', epoch: s.epoch, nonce: s.nonce }, null, 'LOCK VAULT DOWN')) flash('LOCK PROPOSED — SUBMIT IT ONCE SIGNED'); }
+  try { if (await pqSignAndPost(w, c.v, c.dep, c.st, { kind: 'lock', epoch: s.epoch,
+    deadline: Math.floor(Date.now() / 1000) + PQ_DEADLINE, hashes: window.PQExec.ascending(pqPendingWalletEntries(c.v)) }, null, 'LOCK VAULT DOWN')) flash('LOCK PROPOSED — SUBMIT IT ONCE SIGNED'); }
   catch (e) { console.error(e); flash(e.shortMessage || e.message || 'FAILED'); }
   await pqRefresh(c.v);
 }

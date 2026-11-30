@@ -1,39 +1,65 @@
 # PQExecutor
 [Git Source](https://github.com/src-company/multisig/blob/main/src/mods/PQExecutor.sol)
 
-EXPERIMENTAL executor module authorising wallet execution with
+Executor module authorizing wallet execution with
 post-quantum signatures through pluggable verifier contracts. Each key
 names an IPQVerifier and its public key bytes, so one wallet can mix
 schemes — stateless SLH-DSA (FIPS 205), stateful WOTS/XMSS and target-sum
-XMSS — and new schemes need no change here. Successor to HashSigExecutor,
-with the findings of its external review addressed (audit/).
+XMSS — and new schemes need no change here.
 TIMELOCK. The executor bypasses the wallet's timelock, so this module
 applies it instead: `execute` queues for the wallet's own `delay()`, read
-at queue time, and a matured entry may be released for GRACE afterwards,
-then expires. There is no separate module delay to fall out of step with
-the wallet's (a longer one would let ECDSA owners outrun the signers).
+at queue time. A matured entry may be released until the EARLIER of
+eta + GRACE and its signed deadline + that delay, then expires — so the
+signed deadline bounds release as well as submission.
 AUTHORITY. Until the wallet is locked down, its ECDSA owners keep their
 full authority — after the wallet delay they can reconfigure or remove this
 module. The post-quantum guarantee is complete only once the module is the
-wallet's sole owner. `lockWallet` does that IMMEDIATELY at threshold, and
-the batch cancels clear what the owners queued before it.
+wallet's sole owner. `lockWallet` (threshold-signed) and `lockSelf` (called
+by the wallet) do that IMMEDIATELY, and cancel the listed entries of the
+wallet's own queue in the same transaction.
+THE WALLET QUEUE IS THE SHARP EDGE. The wallet's `executeQueued` checks no
+owners and never expires, so an entry the ECDSA owners queued and that
+survives lockdown still runs: `setExecutor`, `addOwner` or `delegateCall`
+there can take over or freeze a locked wallet. List every pending entry
+when locking (rebuild them from the wallet's Queued events), and lock
+BEFORE a break rather than during one — a flood of entries can outrun
+`cancelWallet`, whose list must be strictly ascending and is bounded by
+the per-transaction gas cap.
+RECOVERY PATH. Every call into the wallet carries a v = 0 slot naming this
+module, so once it is the sole owner (threshold 1) it can still act through
+the wallet's own owner path if the wallet's executor is ever changed away
+from it — through the wallet's timelock when that is non-zero. Executor
+changes on a locked wallet should still be one batch of
+[newModule.configure(...), setExecutor(newModule)].
 BRAKES, immediate at threshold: `cancel` (this module's queue) and
 `cancelWallet` (the wallet's own queue), each over a LIST of entries in one
 bundle; entries already gone are skipped, so one late entry cannot sink the
 rest, and the bundle always verifies and burns.
 FRESHNESS. Every digest carries the wallet's `epoch`, which `configure`
-bumps: rotating keys or thresholds kills all outstanding signatures and
-queued entries signed under the old set. Execute bundles also carry a
-signed `deadline`.
+and `deconfigure` bump: rotating keys or thresholds kills all outstanding
+signatures and queued entries signed under the old set. Execute, lock and
+wallet-approval bundles carry a signed `deadline`.
 HYBRID MODE (`ecdsaThreshold != 0`): every action also needs that many
 ECDSA signatures from a module-held signer set over the same digest, so an
-attacker must break both elliptic curves and the post-quantum code.
+attacker must break both elliptic curves and the post-quantum code. A
+signer that cannot sign (a smart account) approves the exact digest with
+`approveEcdsa`; nothing else stands in for a signature.
 STATEFUL keys: the verifier returns the one-time index a signature used and
-this module burns it, per key, per chain. Signers must still never release
-two signatures on one index, and must keep ONE counter per key across all
-chains (see dapp/hashsig.js). STATELESS keys burn nothing.
-A verifier has full authority over the keys that name it: the wallet
-chooses verifiers in `configure`, which is itself threshold-authorised.
+this module burns it, per key, per chain, per deployment. Signers must
+still never release two signatures on one index, and must keep ONE counter
+per key across all chains, verifiers and modules (see dapp/hashsig.js).
+STATELESS keys burn nothing.
+VERIFIERS. A verifier has full authority over the keys that name it.
+`configure` refuses EIP-7702 delegated verifiers, probes each one for a
+well-formed answer, and pins its code hash, which every use re-checks — so
+a verifier whose code changes stops verifying rather than changing what it
+accepts. Use immutable, non-proxy verifiers.
+LIMITS. At most MAX_THRESHOLD post-quantum signatures per bundle (sized for
+the bundled verifiers; a costlier scheme needs a lower threshold), and
+lockdown removes owners in one batch, so very large owner sets cannot be
+locked in one transaction. A locked wallet has no ERC-1271 owner key:
+`approveWallet` (threshold-signed) approves a hash in the wallet's own
+`approve` registry instead.
 Bundle size: signatures are verifier-specific — WOTS/XMSS 2,272 + 32·height
 bytes, SLH-DSA-SHA2-128s 7,856 — and the whole transaction must stay under
 the ~128 KB public mempools relay, so size thresholds to the schemes used.
@@ -43,7 +69,7 @@ The constructor refuses a `0x1111`-marked (guard) address.
 
 ## Constants
 ### GRACE
-How long a matured queue entry stays releasable.
+How long a matured queue entry stays releasable, at most.
 
 
 ```solidity
@@ -79,6 +105,15 @@ the rest of the call — and keeps the bundle under the ~128 KB relay limit.
 
 ```solidity
 uint256 constant MAX_THRESHOLD = 12
+```
+
+
+### HALF_N
+secp256k1n / 2: signatures above it are the malleable twin.
+
+
+```solidity
+uint256 constant HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
 ```
 
 
@@ -118,7 +153,16 @@ bytes32 constant CANCEL_WALLET_TYPEHASH =
 ### LOCK_TYPEHASH
 
 ```solidity
-bytes32 constant LOCK_TYPEHASH = keccak256("PQLockWallet(address multisig,uint32 nonce,uint32 epoch)")
+bytes32 constant LOCK_TYPEHASH =
+    keccak256("PQLockWallet(address multisig,bytes32[] txHashes,uint32 epoch,uint48 deadline)")
+```
+
+
+### APPROVE_WALLET_TYPEHASH
+
+```solidity
+bytes32 constant APPROVE_WALLET_TYPEHASH =
+    keccak256("PQApproveWallet(address multisig,bytes32 hash,bool ok,uint32 nonce,uint32 epoch,uint48 deadline)")
 ```
 
 
@@ -137,10 +181,12 @@ mapping(address multisig => Key[]) internal _keys
 ```
 
 
-### queued
+### _queue
+eta in the low 64 bits, the last releasable second above them.
+
 
 ```solidity
-mapping(address multisig => mapping(bytes32 hash => uint256 eta)) public queued
+mapping(address multisig => mapping(bytes32 hash => uint256 entry)) internal _queue
 ```
 
 
@@ -186,7 +232,8 @@ Replaces the caller's key set and, for hybrid mode, its ECDSA
 signer set (`ecdsaThreshold` 0 with no signers = hash-only). Key ids
 and signers must be strictly ascending. Bumps the epoch, which
 invalidates every outstanding signature and queued entry made under the
-previous configuration; the nonce is kept.
+previous configuration; the nonce is kept. Nothing here proves the new
+set can sign: a locked wallet should rotate one key at a time.
 
 
 ```solidity
@@ -198,11 +245,34 @@ function configure(
 ) public;
 ```
 
+### deconfigure
+
+Clears the caller's configuration — keys, hybrid signers and both
+thresholds — and bumps the epoch, so nothing signed or queued under it
+can run if the module is installed again. For a wallet uninstalling
+the module; re-install as one batch of [configure(...), setExecutor].
+
+
+```solidity
+function deconfigure() public;
+```
+
 ### _setKeys
 
 
 ```solidity
 function _setKeys(KeyInput[] calldata keys, uint16 threshold) internal;
+```
+
+### _checkVerifier
+
+A verifier must be a contract that is not an EIP-7702 delegated
+EOA (whose code can change at will), and must answer garbage with a
+well-formed (false, 0) — evidence it implements IPQVerifier at all.
+
+
+```solidity
+function _checkVerifier(address verifier) internal view;
 ```
 
 ### _setEcdsa
@@ -212,12 +282,21 @@ function _setKeys(KeyInput[] calldata keys, uint16 threshold) internal;
 function _setEcdsa(address[] calldata signers, uint16 ecdsaThreshold) internal;
 ```
 
+### _clearEcdsa
+
+
+```solidity
+function _clearEcdsa() internal;
+```
+
 ### execute
 
 Verifies `threshold` post-quantum signatures (and, in hybrid mode,
 `ecdsaThreshold` ECDSA signatures in `ecdsa`) over the execute digest at
 the wallet's module nonce and epoch, then executes through the executor
-bypass — or, when the wallet has a delay, queues for it.
+bypass — or, when the wallet has a delay, queues for it. Signed calls
+should propagate failures: a target that swallows a failing inner call
+can be released with too little gas for that call to succeed.
 
 
 ```solidity
@@ -254,15 +333,24 @@ function _useNonce(address multisig) internal returns (uint32 n);
 
 
 ```solidity
-function _dispatch(address multisig, address target, uint256 value, bytes calldata data, bytes32 hash) internal;
+function _dispatch(
+    address multisig,
+    address target,
+    uint256 value,
+    bytes calldata data,
+    bytes32 hash,
+    uint48 deadline
+) internal;
 ```
 
 ### executeQueued
 
-Releases a matured entry: permissionless, from its eta until GRACE
-after it, and only while the wallet is still on the epoch it was signed
-under. Entries release in any order — put dependent steps in one
-entry through the wallet's `batch`.
+Releases a matured entry: permissionless, from its eta until the
+earlier of GRACE after it and its signed deadline plus the delay it
+queued under, and only while the wallet is still on the epoch it was
+signed under. Entries release in any order — put dependent steps in one
+entry through the wallet's `batch`. Each release bumps the wallet's
+nonce, which voids owner-signed wallet transactions at that nonce.
 
 
 ```solidity
@@ -296,8 +384,9 @@ Cancels entries in the WALLET's own timelock queue, immediately,
 at threshold — the brake against transactions the ECDSA owners queued
 there (before lockdown, or by whoever holds their keys), which would
 otherwise mature before anything routed through `execute`. Many entries
-per bundle; ones already gone are skipped. Calls nothing on the wallet
-but `cancelQueued` (through one `batch`, which bumps its nonce once).
+per bundle, strictly ascending; ones already gone are skipped. Calls
+nothing on the wallet but `cancelQueued` (through one `batch`, which
+bumps its nonce once).
 
 
 ```solidity
@@ -306,42 +395,94 @@ function cancelWallet(address multisig, bytes32[] calldata txHashes, Sig[] calld
     returns (uint256 cancelled);
 ```
 
-### lockWallet
+### _queueCancels
 
-Locks the wallet down IMMEDIATELY at threshold: this module becomes
-its sole owner (threshold 1) and every other owner is removed, so the
-wallet's ECDSA path cannot act again. It moves no funds, and anything
-that does still waits out the wallet's timelock. Consumes the nonce.
-Already-queued wallet entries are not touched — clear them with
-`cancelWallet`.
+Appends a cancelQueued call to `datas` (from `k`) for each listed
+hash still in the wallet's queue. The list must be strictly ascending,
+so de-duplication is linear. Returns the new length.
 
 
 ```solidity
-function lockWallet(address multisig, Sig[] calldata sigs, bytes calldata ecdsa) public;
+function _queueCancels(address multisig, bytes32[] calldata txHashes, bytes[] memory datas, uint256 k)
+    internal
+    returns (uint256);
+```
+
+### lockWallet
+
+Locks the wallet down IMMEDIATELY at threshold: this module becomes
+its sole owner (threshold 1), every other owner is removed, and every
+listed entry still in the wallet's own queue is cancelled — in one
+transaction, so the ECDSA path cannot act again and nothing it queued
+can follow. It moves no funds, and anything that does still waits out
+the wallet's timelock. Does not consume the execute nonce; a published
+lock bundle stays valid only until its deadline (or a configure).
+
+
+```solidity
+function lockWallet(
+    address multisig,
+    bytes32[] calldata txHashes,
+    uint48 deadline,
+    Sig[] calldata sigs,
+    bytes calldata ecdsa
+) public;
 ```
 
 ### lockSelf
 
 The same lockdown, called by the wallet on itself — e.g. as the
-last step of a batch that installs this module, so the owners removed
-are read from live state rather than trusted from the proposal. The
-module must already be the wallet's executor.
+last step of a wallet batch that configures and installs this module,
+so the owners removed are read from live state rather than trusted from
+the proposal. The module must already be the wallet's executor (in a
+factory createWithCalls the factory is executor until the end, so lock
+there with a follow-up lockWallet).
 
 
 ```solidity
-function lockSelf() public;
+function lockSelf(bytes32[] calldata txHashes) public;
 ```
 
 ### _lock
 
 Makes this module the sole owner at threshold 1, removing every
-other owner, whether or not it is already one of them. Refuses an
-EIP-7702 account (its EOA key would keep control) and a wallet already
-in that state.
+other owner, whether or not it is already one of them, and cancels the
+listed wallet-queue entries. Refuses a wallet with no configuration
+here (it could never act again), an EIP-7702 account (its EOA key would
+keep control) and a wallet already in that state.
 
 
 ```solidity
-function _lock(address multisig) internal;
+function _lock(address multisig, bytes32[] calldata txHashes) internal;
+```
+
+### approveWallet
+
+Approves (or revokes) `hash` in the wallet's own `approve`
+registry, at threshold — which this module can do as the wallet's
+owner. On a locked wallet that is the only way to satisfy ERC-1271
+(Multisig.isValidSignature accepts an owner's on-chain approval of the
+SafeMessage digest). Consumes the execute nonce.
+
+
+```solidity
+function approveWallet(
+    address multisig,
+    bytes32 hash,
+    bool ok,
+    uint48 deadline,
+    Sig[] calldata sigs,
+    bytes calldata ecdsa
+) public;
+```
+
+### _useApproveHash
+
+Consumes the nonce and returns the wallet-approval digest it signs.
+
+
+```solidity
+function _useApproveHash(address multisig, bytes32 hash, bool ok, uint48 deadline) internal returns (bytes32);
 ```
 
 ### _isDelegated
@@ -353,31 +494,36 @@ EIP-7702 delegated EOAs carry 0xef0100 ‖ delegate as their code.
 function _isDelegated(address a) internal view returns (bool);
 ```
 
-### _seen
-
-Whether txHashes[i] already appeared earlier in the list.
-
-
-```solidity
-function _seen(bytes32[] calldata txHashes, uint256 i) internal pure returns (bool);
-```
-
 ### approveEcdsa
 
 Hybrid mode, for ECDSA signers that cannot sign — smart accounts:
 approve a digest on chain, then occupy a v = 0 slot in any bundle
-carrying it. Approvals are per wallet and per digest; digests already
-bind the nonce, epoch and action, so an approval never outlives them.
+carrying it. Approvals are per wallet and per digest. Execute and
+wallet-approval digests bind a nonce and lock digests a deadline; the
+two cancel digests bind only the list and epoch, so an approval of one
+lasts the epoch (harmless: a cancelled entry can never be queued again).
 
 
 ```solidity
 function approveEcdsa(address multisig, bytes32 hash, bool ok) public;
 ```
 
+### _walletExec
+
+Calls the wallet. The v = 0 slot naming this module is ignored
+while it is the wallet's executor (the bypass skips verification), and
+is a valid owner signature once it is the sole owner at threshold 1 —
+the recovery path if the wallet's executor is ever changed away.
+
+
+```solidity
+function _walletExec(address multisig, address target, uint256 value, bytes memory data) internal;
+```
+
 ### _walletBatch
 
 Runs the first `count` calls of `datas` on the wallet itself, in
-one `batch`, through the executor bypass.
+one `batch`.
 
 
 ```solidity
@@ -449,7 +595,38 @@ function getCancelWalletHash(address multisig, bytes32[] calldata txHashes, uint
 
 
 ```solidity
-function getLockHash(address multisig, uint32 nonce, uint32 epoch) public view returns (bytes32);
+function getLockHash(address multisig, bytes32[] calldata txHashes, uint32 epoch, uint48 deadline)
+    public
+    view
+    returns (bytes32);
+```
+
+### getApproveWalletHash
+
+
+```solidity
+function getApproveWalletHash(address multisig, bytes32 hash, bool ok, uint32 nonce, uint32 epoch, uint48 deadline)
+    public
+    view
+    returns (bytes32);
+```
+
+### queued
+
+A queued entry's eta, or 0 if it is not queued.
+
+
+```solidity
+function queued(address multisig, bytes32 hash) public view returns (uint256);
+```
+
+### queuedUntil
+
+The last second a queued entry may be released, or 0.
+
+
+```solidity
+function queuedUntil(address multisig, bytes32 hash) public view returns (uint256);
 ```
 
 ### effectiveDelay
@@ -499,7 +676,9 @@ function keyId(address verifier, bytes calldata publicKey) public pure returns (
 
 Every action needs the hash-based threshold and, in hybrid mode,
 the ECDSA threshold too — cancels included, so an attacker who breaks
-only one scheme cannot block honest actions either.
+only one scheme cannot block honest actions either. The ECDSA half is
+checked first: it is a cheap view, and a bad one must not leave
+published post-quantum signatures behind on unburned one-time indexes.
 
 
 ```solidity
@@ -509,9 +688,10 @@ function _authorize(address multisig, bytes32 hash, Sig[] calldata sigs, bytes c
 ### _verifyEcdsa
 
 `threshold` 65-byte signatures (r, s, v), strictly ascending by
-signer. v = 0 names a signer by address in the first word; it counts if
-that signer is the transaction sender or has approved this digest with
-`approveEcdsa` — so any number of smart accounts can take part.
+signer, low-s only. v = 0 names a signer by address in the first word;
+it counts only if that signer has approved this exact digest with
+`approveEcdsa` — so any number of smart accounts can take part, and a
+contract signer that forwards arbitrary calls gains nothing.
 Hash-only wallets must pass empty `ecdsa`.
 
 
@@ -528,8 +708,9 @@ function _verify(address multisig, bytes32 hash, uint256 threshold, Sig[] callda
 
 ### _check
 
-Asks the key's verifier (a STATICCALL: it cannot change state),
-then burns the one-time index for stateful schemes.
+Asks the key's verifier (a STATICCALL: it cannot change state) —
+only while its code is still what was configured — then burns the
+one-time index for stateful schemes.
 
 
 ```solidity
@@ -584,6 +765,12 @@ event WalletCancelled(address indexed multisig, bytes32 indexed txHash);
 
 ```solidity
 event WalletLocked(address indexed multisig, uint256 ownersRemoved);
+```
+
+### WalletApproved
+
+```solidity
+event WalletApproved(address indexed multisig, bytes32 indexed hash, bool ok);
 ```
 
 ### EcdsaApproved
@@ -647,11 +834,18 @@ error AlreadyLocked();
 error Delegated();
 ```
 
+### NotConfigured
+
+```solidity
+error NotConfigured();
+```
+
 ## Structs
 ### Key
-One signer's key: the verifier for its scheme and its encoded
-public key. `id` = keccak256(abi.encode(verifier, publicKey)) keys the
-one-time bitmap and fixes the ordering.
+One signer's key: the verifier for its scheme, its encoded public
+key, and the verifier's code hash when configured. `id` =
+keccak256(abi.encode(verifier, publicKey)) keys the one-time bitmap and
+fixes the ordering.
 
 
 ```solidity
@@ -659,6 +853,7 @@ struct Key {
     address verifier;
     bytes32 id;
     bytes publicKey;
+    bytes32 codehash;
 }
 ```
 

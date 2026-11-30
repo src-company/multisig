@@ -2187,9 +2187,12 @@ CREATE TABLE IF NOT EXISTS pq_proposals (
   -- A CHECK cannot run a subquery, so each element is matched through the
   -- joined string; array_position rules out a NULL element, which
   -- array_to_string would silently skip.
-  hashes      text[] CHECK (cardinality(hashes) BETWEEN 1 AND 64 AND array_ndims(hashes) = 1
+  -- Empty only for a lock (which may cancel no wallet-queue entries); the
+  -- kind shape below requires at least one for a cancel.
+  hashes      text[] CHECK (cardinality(hashes) <= 64 AND (cardinality(hashes) = 0 OR (
+                array_ndims(hashes) = 1
                 AND array_position(hashes, NULL) IS NULL
-                AND array_to_string(hashes, ',') ~ '^0x[0-9a-f]{64}(,0x[0-9a-f]{64})*$'),
+                AND array_to_string(hashes, ',') ~ '^0x[0-9a-f]{64}(,0x[0-9a-f]{64})*$'))),
   digest      text NOT NULL CHECK (digest ~ '^0x[0-9a-f]{64}$'),
   description text CHECK (length(description) <= 256),
   proposed_by text CHECK (proposed_by ~ '^0x([0-9a-f]{40}|[0-9a-f]{64})$'),
@@ -2198,10 +2201,11 @@ CREATE TABLE IF NOT EXISTS pq_proposals (
   CONSTRAINT pq_proposals_kind_shape CHECK (CASE kind
     WHEN 'execute' THEN nonce IS NOT NULL AND deadline IS NOT NULL AND target IS NOT NULL
                         AND value IS NOT NULL AND call_data IS NOT NULL AND hashes IS NULL
-    WHEN 'lock'    THEN nonce IS NOT NULL AND deadline IS NULL AND target IS NULL
-                        AND value IS NULL AND call_data IS NULL AND hashes IS NULL
+    WHEN 'lock'    THEN nonce IS NULL AND deadline IS NOT NULL AND target IS NULL
+                        AND value IS NULL AND call_data IS NULL AND hashes IS NOT NULL
     ELSE                nonce IS NULL AND deadline IS NULL AND target IS NULL
                         AND value IS NULL AND call_data IS NULL AND hashes IS NOT NULL
+                        AND cardinality(hashes) >= 1
   END)
 );
 CREATE INDEX IF NOT EXISTS idx_pq_proposals_wallet ON pq_proposals (wallet_id, proposed_at DESC);

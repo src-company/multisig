@@ -29,20 +29,15 @@ contract PQExecutorPlansTest is Test {
         uint16 ecdsaThreshold,
         bytes32[] memory pending
     ) internal pure returns (bytes memory) {
-        uint256 n = 3 + pending.length;
-        address[] memory targets = new address[](n);
-        uint256[] memory values = new uint256[](n);
-        bytes[] memory datas = new bytes[](n);
+        address[] memory targets = new address[](3);
+        uint256[] memory values = new uint256[](3);
+        bytes[] memory datas = new bytes[](3);
         targets[0] = executor;
         datas[0] = abi.encodeCall(PQExecutor.configure, (sortedKeys, threshold, ecdsaSorted, ecdsaThreshold));
         targets[1] = wallet;
         datas[1] = abi.encodeCall(Multisig.setExecutor, (executor));
         targets[2] = executor;
-        datas[2] = abi.encodeCall(PQExecutor.lockSelf, ());
-        for (uint256 i; i < pending.length; ++i) {
-            targets[3 + i] = wallet;
-            datas[3 + i] = abi.encodeCall(Multisig.cancelQueued, (pending[i]));
-        }
+        datas[2] = abi.encodeCall(PQExecutor.lockSelf, (pending));
         return abi.encodeCall(Multisig.batch, (targets, values, datas));
     }
 
@@ -135,7 +130,7 @@ contract PQExecutorPlansTest is Test {
         assertEq(
             x.getCancelWalletHash(wallet, pending, 2), vm.parseJsonBytes32(json, ".cancelWalletDigest"), "cancelWallet"
         );
-        assertEq(x.getLockHash(wallet, 3, 2), vm.parseJsonBytes32(json, ".lockDigest"), "lock");
+        assertEq(x.getLockHash(wallet, pending, 2, 1900000000), vm.parseJsonBytes32(json, ".lockDigest"), "lock");
     }
 
     // ───────── The plans work on real wallets ─────────

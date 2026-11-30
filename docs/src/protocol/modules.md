@@ -157,10 +157,11 @@ while the balance is zero. Tokens are not swept.
 
 ## PQExecutor
 
-> **Experimental.** Not audited in its current form and not deployed. It is the
-> post-quantum executor going forward. It succeeds `HashSigExecutor` (below)
-> and has the findings of that module's
-> [external review](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-hashsig.md) addressed.
+> **Experimental.** Not yet deployed. It is the post-quantum executor going
+> forward. It succeeds `HashSigExecutor` (below). The findings of two external
+> reviews are addressed: [round 1](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-hashsig.md)
+> on `HashSigExecutor`, and [round 2](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-pq-round2.md)
+> on this module.
 
 One executor for every post-quantum signature scheme. Each key names a
 **verifier contract** and its public-key bytes, so one wallet can mix schemes.
@@ -171,12 +172,14 @@ move funds alone.
 
 ```solidity
 configure(KeyInput[] keys, uint16 threshold, address[] ecdsaSigners, uint16 ecdsaThreshold)  // by the wallet
+deconfigure()                                                                // by the wallet, on uninstall
 execute(address multisig, address target, uint256 value, bytes data, uint48 deadline, Sig[] sigs, bytes ecdsa)
 executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline)
 cancel(address multisig, bytes32[] hashes, Sig[] sigs, bytes ecdsa)          // module queue, many per bundle
-cancelWallet(address multisig, bytes32[] txHashes, Sig[] sigs, bytes ecdsa)  // wallet queue, many per bundle
-lockWallet(address multisig, Sig[] sigs, bytes ecdsa)                        // immediate lockdown
-lockSelf()                                                                   // the same, called by the wallet
+cancelWallet(address multisig, bytes32[] txHashes, Sig[] sigs, bytes ecdsa)  // wallet queue, strictly ascending
+lockWallet(address multisig, bytes32[] txHashes, uint48 deadline, Sig[] sigs, bytes ecdsa)  // immediate lockdown + cancels
+lockSelf(bytes32[] txHashes)                                                 // the same, called by the wallet
+approveWallet(address multisig, bytes32 hash, bool ok, uint48 deadline, Sig[] sigs, bytes ecdsa)  // ERC-1271 when locked
 approveEcdsa(address multisig, bytes32 hash, bool ok)                        // hybrid signers that are contracts
 ```
 
@@ -213,16 +216,21 @@ anything for a stateless key.
 - **at most 32 keys.**
 - **each public key once, whatever verifier it names.** The same key behind
   two copies of a verifier would otherwise let one signature fill two slots.
+- **well-behaved verifiers.** Each verifier must be a contract that is not an
+  EIP-7702 delegated account, and must answer an empty probe with `(false, 0)`.
+  Its code hash is pinned and re-checked on every use, so a verifier whose
+  code changes stops verifying. Use immutable, non-proxy verifiers.
 
 ### How it fits the wallet
 
 - **One timelock.** `execute` queues for the wallet's own `delay()`, read at
   queue time. There is no separate module delay to fall out of step with it.
-  A matured entry can be released for `GRACE` (14 days) and then expires.
+  A matured entry can be released until the earlier of `GRACE` (14 days) and
+  its signed deadline plus the delay, and then expires (`queuedUntil`).
 - **Freshness.** Every digest carries the wallet's `epoch`, which `configure`
-  bumps. Rotating keys or thresholds kills every outstanding signature and
-  queued entry made under the old set. Execute bundles also carry a signed
-  `deadline`.
+  and `deconfigure` bump. Rotating keys or thresholds, or uninstalling, kills
+  every outstanding signature and queued entry made under the old set. Execute,
+  lock and wallet-approval bundles also carry a signed `deadline`.
 - **Brakes.** `cancel` (the module's queue) and `cancelWallet` (the wallet's own
   queue) are immediate at threshold. Each takes a list of entries, and skips
   entries already gone. Both always verify and burn, so a late cancel never
@@ -231,19 +239,33 @@ anything for a stateless key.
   immediately, at threshold.
   - It reads the live owner list and removes every other owner, including when
     the module is already a co-owner.
-  - The wallet can do the same to itself with `lockSelf`.
-  - It refuses EIP-7702 accounts, whose EOA key would keep control.
+  - **In the same transaction it cancels the listed entries of the wallet's own
+    queue.** That queue checks no owners and never expires, so one surviving
+    `setExecutor`, `addOwner` or `delegateCall` entry could take over a locked
+    wallet. List every pending entry (the dapp rebuilds them from `Queued`
+    events), and lock before a break rather than during one.
+  - The wallet can do the same to itself with `lockSelf(txHashes)`.
+  - It refuses unconfigured wallets and EIP-7702 accounts, whose EOA key would
+    keep control.
   - Until lockdown, the wallet's ECDSA owners keep full authority after the
     wallet delay.
   - Lockdown moves no funds: anything that does still waits out the timelock.
-    Clear what the owners queued before it with `cancelWallet`.
+- **Recovery path.** Every call the module makes into the wallet carries a
+  `v = 0` slot naming the module. If the executor is ever changed away from it,
+  the module, as sole owner at threshold 1, can still act through the wallet's
+  owner path.
+- **ERC-1271.** A locked wallet has no owner key to sign with. `approveWallet`
+  (threshold-signed, consumes the nonce) approves a hash in the wallet's own
+  `approve` registry instead.
 - **Hybrid mode,** as in `HashSigExecutor`. With `ecdsaThreshold != 0`, every
   action (cancels and lock included) also needs ECDSA signatures from a signer
   set held in the module.
   - A signer that is a contract (a smart account) approves the digest on chain
     with `approveEcdsa` and takes a `v = 0` slot. Any number of them can sign
     one bundle.
-  - The transaction sender can take a slot without approving.
+  - A `v = 0` slot counts only with an on-chain approval of that exact
+    digest; being the transaction sender is not enough. High-s signatures are
+    rejected.
 
 ### The safe default
 
@@ -263,10 +285,11 @@ There are two forms:
   normal flow. In order, it:
   1. configures the module;
   2. installs it as executor;
-  3. calls the module's `lockSelf`, which removes the owners read on chain, so
-     a proposal cannot leave anyone behind with sole ECDSA control;
-  4. cancels the pending wallet-queue entries it was given. Entries queued
-     after the proposal was built survive until a `cancelWallet`.
+  3. calls the module's `lockSelf(pending)`, which removes the owners read on
+     chain, so a proposal cannot leave anyone behind with sole ECDSA control,
+     and cancels the pending wallet-queue entries it was given in the same
+     step. Entries queued after the proposal was built survive until a
+     `cancelWallet`.
 
 Both are pinned byte for byte against a Solidity rebuild, and run end to end on
 real wallets (`test/PQExecutorPlans.t.sol`). EIP-7702 accounts cannot be locked
