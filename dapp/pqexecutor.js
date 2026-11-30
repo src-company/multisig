@@ -324,10 +324,10 @@
   // deployer and salt, the same on every chain, so they are known before
   // deployment. The interface offers post-quantum features on a chain only
   // when the executor here has code there; until then this is inert.
-  // `executor` is filled in with the mined vanity salt's address at deploy.
+  // Sepolia: deployed 2026-11-30, code hashes checked against this build.
   const DEPLOYMENTS = {
     11155111: {
-      executor: null,
+      executor: '0x00000000b6283E903Fb49E8734609676d494c2cE',
       verifiers: {
         slhdsa: '0x5Ce3A739757323aF403Be00E0C574b9ecABcCD42',
         wots: '0xFf4d11415B8040F965a70EDe921F50E3374640d5',

@@ -182,10 +182,11 @@ test('the upgrade waits for every owner and uses only verified keys', () => {
   assert.throws(() => PQExec.upgradeFromRegistry({ ...base, deployment: null, rows: [] }), /not offered/);
 });
 
-test('post-quantum is inert on a chain until its executor is configured', () => {
-  assert.strictEqual(PQExec.deployment(11155111), null);
+test('post-quantum is live on Sepolia and inert where the executor is not deployed', () => {
+  const d = PQExec.deployment(11155111);
+  assert.strictEqual(d.executor, '0x00000000b6283E903Fb49E8734609676d494c2cE');
+  assert.ok(d.verifiers.slhdsa && d.verifiers.wots && d.verifiers.targetsum);
   assert.strictEqual(PQExec.deployment(1), null);
-  assert.ok(PQExec.DEPLOYMENTS[11155111].verifiers.slhdsa);
 });
 
 // ── operating a locked wallet ────────────────────────────────────────────

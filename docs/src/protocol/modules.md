@@ -157,7 +157,8 @@ while the balance is zero. Tokens are not swept.
 
 ## PQExecutor
 
-> **Experimental.** Not yet deployed. It is the post-quantum executor going
+> **Experimental, Sepolia only.** Deployed on Sepolia at
+> `0x00000000b6283E903Fb49E8734609676d494c2cE`. It is the post-quantum executor going
 > forward. It succeeds `HashSigExecutor` (below). The findings of two external
 > reviews are addressed: [round 1](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-hashsig.md)
 > on `HashSigExecutor`, and [round 2](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-pq-round2.md)
@@ -308,6 +309,19 @@ key needs protecting.
 
 The script refuses mainnet unless `ALLOW_MAINNET=true`, and is tested against
 CreateX's real bytecode (`test/DeployPQ.t.sol`).
+
+| Sepolia | Address |
+|---|---|
+| `PQExecutor` | `0x00000000b6283E903Fb49E8734609676d494c2cE` |
+| `SlhDsaSha2_128sVerifier` | `0x5Ce3A739757323aF403Be00E0C574b9ecABcCD42` |
+| `WotsXmssVerifier` | `0xFf4d11415B8040F965a70EDe921F50E3374640d5` |
+| `TargetSumXmssVerifier` | `0xb0136049cEA46bD07333feeDC5a2f116cc5a4Cd4` |
+
+Sepolia now charges far more for new state than Foundry's local EVM does,
+about 1,600 gas per deployed byte. `forge script`'s gas limits come out too
+low there, and the first broadcast reverted. Send each CreateX call with the
+node's own `eth_estimateGas` plus a margin. The executor took 28.8M gas,
+which Sepolia allowed.
 
 ## HashSigExecutor
 
