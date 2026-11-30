@@ -68,6 +68,13 @@ contract HashSigVectorsTest is Test {
         assertEq(digest, vm.parseJsonBytes32(json, ".cancelDigest"));
     }
 
+    function test_vector_cancelWalletDigestMatchesContract() public view {
+        bytes32 digest = harness.getCancelWalletHash(
+            vm.parseJsonAddress(json, ".exec.multisig"), vm.parseJsonBytes32(json, ".digest")
+        );
+        assertEq(digest, vm.parseJsonBytes32(json, ".cancelWalletDigest"));
+    }
+
     function test_vector_keyMatchesSolidityReference() public view {
         HashSigExecutor.Key memory k = _signer().publicKey();
         assertEq(k.root, vm.parseJsonBytes32(json, ".root"));
@@ -111,6 +118,44 @@ contract HashSigVectorsTest is Test {
         sigs[0] = _sig();
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
         harness.verify(vm.parseJsonBytes32(json, ".cancelDigest"), sigs);
+    }
+
+    /// @dev Heights 0, 1 and 5, at first, middle and last leaves.
+    function test_vector_extraShapes() public {
+        for (uint256 i; i < 5; ++i) {
+            string memory p = string.concat(".extra[", vm.toString(i), "]");
+            HashSigSigner.Signer memory k = HashSigSigner.Signer(
+                vm.parseJsonBytes32(json, string.concat(p, ".secret")),
+                vm.parseJsonBytes32(json, string.concat(p, ".seed")),
+                uint8(vm.parseJsonUint(json, string.concat(p, ".height")))
+            );
+            bytes32 root = vm.parseJsonBytes32(json, string.concat(p, ".root"));
+            bytes32 digest = vm.parseJsonBytes32(json, string.concat(p, ".digest"));
+            assertEq(k.publicKey().root, root, "root");
+
+            HashSigExecutor.Sig memory js;
+            js.key = 0;
+            js.leaf = vm.parseJsonUint(json, string.concat(p, ".sig.leaf"));
+            js.r = vm.parseJsonBytes32(json, string.concat(p, ".sig.r"));
+            bytes32[] memory chain = vm.parseJsonBytes32Array(json, string.concat(p, ".sig.chain"));
+            for (uint256 j; j < 67; ++j) {
+                js.chain[j] = chain[j];
+            }
+            js.path = k.height == 0 ? new bytes32[](0) : vm.parseJsonBytes32Array(json, string.concat(p, ".sig.path"));
+
+            HashSigExecutor.Sig memory sol = HashSigSigner.sign(k, 0, js.leaf, digest);
+            assertEq(sol.r, js.r, "r");
+            assertEq(keccak256(abi.encode(sol.chain)), keccak256(abi.encode(js.chain)), "chain");
+            assertEq(keccak256(abi.encode(sol.path)), keccak256(abi.encode(js.path)), "path");
+
+            HashSigExecutor.Key[] memory keys = new HashSigExecutor.Key[](1);
+            keys[0] = HashSigExecutor.Key(k.seed, root, k.height);
+            harness.configure(keys, 1, 0);
+            HashSigExecutor.Sig[] memory sigs = new HashSigExecutor.Sig[](1);
+            sigs[0] = js;
+            harness.verify(digest, sigs);
+            assertTrue(harness.isLeafUsed(root, js.leaf));
+        }
     }
 }
 

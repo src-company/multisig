@@ -13,8 +13,10 @@
 //   message:     md = keccak256(abi.encode(r, seed, root, leaf, digest))
 //
 // Secret derivation is this file's choice, not the contract's (the contract
-// never sees it): sk(leaf, i) = keccak256(secret ‖ leaf ‖ i), and the per-
-// signature randomiser r = keccak256(secret ‖ leaf ‖ digest). The Solidity
+// never sees it): sk(leaf, i) = keccak256(secret ‖ (1 << 248 | leaf) ‖ i), and
+// the per-signature randomiser r = keccak256(secret ‖ (2 << 248 | leaf) ‖ digest).
+// The tag bytes keep the two apart: without them a digest equal to a small
+// integer would make r a chain secret. The Solidity
 // reference signer in test/HashSigExecutor.t.sol derives the same way, which is
 // what lets test/fixtures/hashsig-vector.json be checked from both sides.
 //
@@ -211,6 +213,7 @@
   function secretKey(secret, leaf, i) {
     SK.set(secret, 0);
     SK.fill(0, 32, 96);
+    SK[32] = 1;
     putU32(SK, 60, leaf);
     putU32(SK, 92, i);
     return keccakInto(SK, 0, 96, new Uint8Array(32), 0);
@@ -219,6 +222,7 @@
   function randomiser(secret, leaf, digest) {
     const b = new Uint8Array(96);
     b.set(secret, 0);
+    b[32] = 2;
     putU32(b, 60, leaf);
     b.set(digest, 64);
     return keccak256(b);
@@ -346,6 +350,36 @@
     return 2 ** key.height - key.next;
   }
 
+  /**
+   * Leaves held back for rotating to a new key. Rotation itself costs a
+   * signature from each of `threshold` signers, and may need a retry or a
+   * cancel, so a key must not be allowed to spend its last leaves on ordinary
+   * proposals: a locked-down wallet whose keys are all exhausted can never
+   * authorise anything again.
+   */
+  function reserve(key) {
+    return Math.min(16, Math.floor(2 ** key.height / 8));
+  }
+
+  /** { remaining, reserve, low, mustRotate } — for the interface to warn on. */
+  function status(key) {
+    checkKey(key);
+    const r = remaining(key), res = reserve(key);
+    return { remaining: r, reserve: res, low: r <= 2 * res, mustRotate: r <= res };
+  }
+
+  /** Refuses a key whose state is malformed rather than signing with it. */
+  function checkKey(key) {
+    if (!key || key.v !== 1) throw new Error('HashSig: unknown key format');
+    checkHeight(key.height);
+    if (!Number.isInteger(key.next) || key.next < 0 || key.next > 2 ** key.height) {
+      throw new Error('HashSig: key counter is corrupt; restore it, then syncWithChain and skip a margin');
+    }
+    if (!Array.isArray(key.tree) || key.tree.length !== key.height + 1 || key.tree[key.height][0] !== key.root) {
+      throw new Error('HashSig: key tree does not match its root');
+    }
+  }
+
   function signLeaf(key, keyIndex, leaf, digestHex) {
     const secret = fromHex(key.secret, 32);
     const seed = fromHex(key.seed, 32);
@@ -364,24 +398,49 @@
     return { key: keyIndex, leaf, r: toHex(r), chain, path };
   }
 
+  // Highest leaf this page has handed out, per key root. Updated synchronously
+  // before sign() awaits anything, so two overlapping calls, or a caller that
+  // kept a stale copy of the key, cannot both get the same leaf.
+  const issued = new Map();
+
   /**
    * Signs a 32-byte digest with the key's next unused leaf.
    *
-   * `persist(updatedKey)` is awaited with the counter already advanced BEFORE
-   * the signature is computed. It must store the key durably and throw if it
-   * cannot; a throw means no signature was made and the leaf is merely skipped.
+   * `persist(updatedKey, expectedNext)` is awaited with the counter already
+   * advanced BEFORE the signature is computed. It must store the key durably
+   * and throw if it cannot; a throw means no signature was made and the leaf
+   * is merely skipped. Storage should compare-and-swap: write only if the
+   * stored counter still equals `expectedNext`, and throw otherwise. That is
+   * what stops two tabs or windows from handing out the same leaf; within one
+   * page, sign() refuses stale or concurrent use itself.
    *
    * keyIndex is the key's position in the wallet's configured key list.
+   * The last reserve(key) leaves are for rotation only: pass { rotation: true }
+   * when signing the configure() that moves the wallet to new keys.
+   *
+   * The signature is checked against the key before it is returned, so a
+   * corrupted cached tree fails here rather than on chain.
    * Returns { sig, key: updatedKey }.
    */
   async function sign(key, digestHex, opts) {
     if (!opts || typeof opts.persist !== 'function') throw new Error('HashSig: sign() needs a persist callback');
     if (!Number.isInteger(opts.keyIndex) || opts.keyIndex < 0) throw new Error('HashSig: keyIndex required');
+    checkKey(key);
+    fromHex(digestHex, 32);
     if (remaining(key) <= 0) throw new Error('HashSig: key exhausted, rotate to a new key');
+    if (remaining(key) <= reserve(key) && !opts.rotation) {
+      throw new Error('HashSig: only the rotation reserve is left; rotate this key (sign the rotation with { rotation: true })');
+    }
+    if (key.next < (issued.get(key.root) || 0)) {
+      throw new Error('HashSig: stale key; a later leaf was already used in this session, reload the key from storage');
+    }
     const leaf = key.next;
+    issued.set(key.root, leaf + 1);
     const updated = Object.assign({}, key, { next: leaf + 1 });
-    await opts.persist(updated);
-    return { sig: signLeaf(key, opts.keyIndex, leaf, digestHex), key: updated };
+    await opts.persist(updated, leaf);
+    const sig = signLeaf(key, opts.keyIndex, leaf, digestHex);
+    if (!verify(publicKey(key), digestHex, sig)) throw new Error('HashSig: self-check failed; the stored key is corrupt');
+    return { sig, key: updated };
   }
 
   /**
@@ -394,6 +453,7 @@
    * invisible to it, so after any restore also skip() a generous margin.
    */
   async function syncWithChain(key, isLeafUsed, window) {
+    checkKey(key);
     window = window === undefined ? 64 : window;
     const end = Math.min(2 ** key.height, key.next + window);
     let next = key.next;
@@ -442,16 +502,20 @@
     'function execute(address multisig, address target, uint256 value, bytes data, ' + SIG_TUPLE + '[] sigs)',
     'function executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce)',
     'function cancel(address multisig, bytes32 hash, ' + SIG_TUPLE + '[] sigs)',
+    'function cancelWallet(address multisig, bytes32 txHash, ' + SIG_TUPLE + '[] sigs)',
+    'function effectiveDelay(address multisig) view returns (uint256)',
     'function configs(address multisig) view returns (uint16 threshold, uint32 delay, uint32 nonce)',
     'function getKeys(address multisig) view returns (' + KEY_TUPLE + '[])',
     'function queued(address multisig, bytes32 hash) view returns (uint256)',
     'function isLeafUsed(bytes32 root, uint256 leaf) view returns (bool)',
     'function getExecuteHash(address multisig, address target, uint256 value, bytes data, uint32 nonce) view returns (bytes32)',
     'function getCancelHash(address multisig, bytes32 hash) view returns (bytes32)',
+    'function getCancelWalletHash(address multisig, bytes32 txHash) view returns (bytes32)',
     'event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 delay)',
     'event Executed(address indexed multisig, bytes32 indexed hash, uint32 nonce)',
     'event Queued(address indexed multisig, bytes32 indexed hash, uint256 eta)',
     'event Cancelled(address indexed multisig, bytes32 indexed hash)',
+    'event WalletCancelled(address indexed multisig, bytes32 indexed txHash)',
   ];
 
   /** Orders signatures by key index, as the contract requires, and rejects duplicates. */
@@ -486,11 +550,20 @@
     );
   }
 
+  /** EIP-712 digest HashSigExecutor.getCancelWalletHash computes. Needs ethers. */
+  function cancelWalletDigest(p) {
+    return root.ethers.TypedDataEncoder.hash(
+      domain(p.chainId, p.module),
+      { HashSigCancelWallet: [{ name: 'multisig', type: 'address' }, { name: 'txHash', type: 'bytes32' }] },
+      { multisig: p.multisig, txHash: p.txHash }
+    );
+  }
+
   root.HashSig = {
     W, LEN, MAX_HEIGHT, ABI,
-    generate, publicKey, remaining, sign, syncWithChain, skip, verify, bundle,
-    executeDigest, cancelDigest,
+    generate, publicKey, remaining, reserve, status, sign, syncWithChain, skip, verify, bundle,
+    executeDigest, cancelDigest, cancelWalletDigest,
     keccak256, toHex, fromHex,
-    _internal: { walk, digits, messageHash }, // for tests
+    _internal: { walk, digits, messageHash, forgetIssued: () => issued.clear() }, // for tests
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

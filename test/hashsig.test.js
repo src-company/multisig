@@ -15,7 +15,7 @@
 // 3. A signature never exists before its leaf is persisted. sign() awaits the
 //    persist callback first, and a persist that throws leaves no signature.
 
-const { test } = require('node:test');
+const { test, beforeEach } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -41,6 +41,10 @@ const id = (s) => ethers.keccak256(ethers.toUtf8Bytes(s));
 
 const KEY = HashSig.generate({ height: 3, secret: id('hashsig vector secret'), seed: id('hashsig vector seed') });
 const noop = async () => {};
+
+// Each test starts from KEY's fresh state, which the stale-key guard would
+// otherwise (rightly) refuse after the first test signs with it.
+beforeEach(() => HashSig._internal.forgetIssued());
 
 function flipHex(h, at) {
   const i = 2 + at;
@@ -114,7 +118,7 @@ test('every leaf signs and verifies', async () => {
   const pub = HashSig.publicKey(KEY);
   for (let leaf = 0; leaf < 8; leaf++) {
     const digest = id('msg ' + leaf);
-    const out = await HashSig.sign(key, digest, { keyIndex: 2, persist: noop });
+    const out = await HashSig.sign(key, digest, { keyIndex: 2, persist: noop, rotation: leaf === 7 });
     assert.strictEqual(out.sig.leaf, leaf);
     assert.strictEqual(out.sig.key, 2);
     assert.strictEqual(out.sig.chain.length, 67);
@@ -123,7 +127,57 @@ test('every leaf signs and verifies', async () => {
     key = out.key;
   }
   assert.strictEqual(HashSig.remaining(key), 0);
-  await assert.rejects(HashSig.sign(key, id('one too many'), { keyIndex: 0, persist: noop }), /exhausted/);
+  await assert.rejects(HashSig.sign(key, id('one too many'), { keyIndex: 0, persist: noop, rotation: true }), /exhausted/);
+});
+
+test('the last leaves are reserved for rotation', async () => {
+  // Height 3: 8 leaves, reserve 1. Height 10: reserve 16.
+  assert.strictEqual(HashSig.reserve(KEY), 1);
+  assert.strictEqual(HashSig.reserve({ height: 10 }), 16);
+  assert.strictEqual(HashSig.reserve({ height: 0 }), 0);
+  const nearlyDone = HashSig.skip(KEY, 7);
+  assert.deepStrictEqual(plain(HashSig.status(nearlyDone)), { remaining: 1, reserve: 1, low: true, mustRotate: true });
+  assert.deepStrictEqual(plain(HashSig.status(KEY)), { remaining: 8, reserve: 1, low: false, mustRotate: false });
+  let persisted = false;
+  await assert.rejects(
+    HashSig.sign(nearlyDone, id('ordinary'), { keyIndex: 0, persist: async () => { persisted = true; } }),
+    /rotation reserve/
+  );
+  assert.strictEqual(persisted, false, 'a refused signature spends no leaf');
+  const { sig } = await HashSig.sign(nearlyDone, id('rotate'), { keyIndex: 0, persist: noop, rotation: true });
+  assert.strictEqual(sig.leaf, 7);
+});
+
+test('a corrupt counter or tree is refused before any leaf is spent', async () => {
+  const bad = [
+    { ...KEY, next: undefined },
+    { ...KEY, next: NaN },
+    { ...KEY, next: -1 },
+    { ...KEY, next: 2.5 },
+    { ...KEY, next: 9 },
+    { ...KEY, v: 2 },
+    { ...KEY, root: KEY.tree[0][0] },
+    { ...KEY, tree: KEY.tree.slice(0, 3) },
+  ];
+  for (const [i, k] of bad.entries()) {
+    let persisted = false;
+    await assert.rejects(
+      HashSig.sign(k, id('corrupt'), { keyIndex: 0, persist: async () => { persisted = true; } }),
+      /corrupt|format|tree/,
+      'case ' + i
+    );
+    assert.strictEqual(persisted, false, 'case ' + i);
+  }
+  await assert.rejects(HashSig.sign(KEY, '0x1234', { keyIndex: 0, persist: noop }), /hex|bytes/);
+});
+
+test('a corrupted cached tree is caught by the self-check', async () => {
+  const tree = KEY.tree.map((level) => level.slice());
+  tree[0][1] = flipHex(tree[0][1], 3); // sibling of leaf 0, used in its path
+  await assert.rejects(
+    HashSig.sign({ ...KEY, tree }, id('self-check'), { keyIndex: 0, persist: noop }),
+    /self-check/
+  );
 });
 
 test('verify rejects the wrong digest, key, leaf, chain, path and shape', async () => {
@@ -196,6 +250,36 @@ test('sign persists the advanced counter before the signature exists', async () 
   assert.strictEqual(KEY.next, 0, 'input key is not mutated');
 });
 
+test('persist receives the expected counter for compare-and-swap', async () => {
+  let seen;
+  await HashSig.sign(HashSig.skip(KEY, 3), id('cas'), {
+    keyIndex: 0,
+    persist: async (k, expectedNext) => { seen = [k.next, expectedNext]; },
+  });
+  assert.deepStrictEqual(seen, [4, 3]);
+});
+
+test('overlapping sign calls on one key cannot share a leaf', async () => {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const first = HashSig.sign(KEY, id('one'), { keyIndex: 0, persist: () => gate });
+  await assert.rejects(HashSig.sign(KEY, id('two'), { keyIndex: 0, persist: noop }), /stale key/);
+  release();
+  assert.strictEqual((await first).sig.leaf, 0);
+});
+
+test('a stale copy of the key is refused after a later leaf was used', async () => {
+  const { key: after } = await HashSig.sign(KEY, id('first'), { keyIndex: 0, persist: noop });
+  await assert.rejects(HashSig.sign(KEY, id('second'), { keyIndex: 0, persist: noop }), /stale key/);
+  const { sig } = await HashSig.sign(after, id('second'), { keyIndex: 0, persist: noop });
+  assert.strictEqual(sig.leaf, 1);
+});
+
+test('a failed persist still retires the leaf in this session', async () => {
+  await assert.rejects(HashSig.sign(KEY, id('x'), { keyIndex: 0, persist: async () => { throw new Error('quota'); } }), /quota/);
+  await assert.rejects(HashSig.sign(KEY, id('y'), { keyIndex: 0, persist: noop }), /stale key/);
+});
+
 test('a failing persist yields no signature', async () => {
   await assert.rejects(
     HashSig.sign(KEY, id('fail'), { keyIndex: 0, persist: async () => { throw new Error('disk full'); } }),
@@ -231,6 +315,9 @@ test('skip advances and clamps at capacity', () => {
 
 test('ABI parses and encodes an execute call with a signature bundle', async () => {
   const iface = new ethers.Interface(HashSig.ABI);
+  for (const f of ['configure', 'execute', 'executeQueued', 'cancel', 'cancelWallet', 'effectiveDelay', 'getCancelWalletHash']) {
+    assert.ok(iface.getFunction(f), f);
+  }
   const { sig } = await HashSig.sign(KEY, id('abi'), { keyIndex: 0, persist: noop });
   const data = iface.encodeFunctionData('execute', [
     '0x000000000000000000000000000000000000bEEF', '0x000000000000000000000000000000000000dEaD', 1n, '0x', [sig],
@@ -256,7 +343,19 @@ async function buildVector() {
   };
   const digest = HashSig.executeDigest(exec);
   const cancel = HashSig.cancelDigest({ chainId: exec.chainId, module: exec.module, multisig: exec.multisig, hash: digest });
+  const cancelWallet = HashSig.cancelWalletDigest({
+    chainId: exec.chainId, module: exec.module, multisig: exec.multisig, txHash: digest,
+  });
   const { sig } = await HashSig.sign(HashSig.skip(KEY, 5), digest, { keyIndex: 0, persist: noop });
+  // More shapes for the Solidity side to check: a single one-time key, the
+  // smallest tree, and a taller one at its first, middle and last leaf.
+  const extra = [];
+  for (const [height, leaf] of [[0, 0], [1, 1], [5, 0], [5, 17], [5, 31]]) {
+    const k = HashSig.generate({ height, secret: id('extra secret ' + height), seed: id('extra seed ' + height) });
+    const d = id('extra digest ' + height + ' ' + leaf);
+    const out = await HashSig.sign(HashSig.skip(k, leaf), d, { keyIndex: 0, persist: noop, rotation: true });
+    extra.push({ secret: k.secret, seed: k.seed, height, root: k.root, digest: d, sig: out.sig });
+  }
   return plain({
     note: 'Generated by test/hashsig.test.js from dapp/hashsig.js; checked on chain by test/HashSigVectors.t.sol.',
     secret: KEY.secret,
@@ -266,7 +365,9 @@ async function buildVector() {
     exec,
     digest,
     cancelDigest: cancel,
+    cancelWalletDigest: cancelWallet,
     sig,
+    extra,
   });
 }
 

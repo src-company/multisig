@@ -21,8 +21,12 @@ every leaf it verifies, so a burned leaf can never be used again, but it
 cannot see signatures that never reach the chain. Signers must persist their
 next leaf index BEFORE releasing a signature, and must treat a leaf as spent
 once any signature made with it has left the device, whatever the chain says.
-Execution honours this module's own delay, not the wallet's (the executor
-bypasses the wallet's timelock). Cancel is always immediate at threshold.
+The executor bypasses the wallet's timelock, so execution waits for the
+LONGER of this module's delay and the wallet's own `delay()` — installing
+the module never shortens the window the wallet's timelock promises.
+Cancels are always immediate at threshold: `cancel` for this module's
+queue, `cancelWallet` for the wallet's own (the module takes the executor
+slot TimelockExecutor would otherwise hold, so it must provide that brake).
 Singleton — one deployment serves all multisigs, keyed by msg.sender.
 WARNING: Do NOT deploy at a vanity `0x1111` address (pre/post guard).
 
@@ -32,6 +36,18 @@ WARNING: Do NOT deploy at a vanity `0x1111` address (pre/post guard).
 
 ```solidity
 uint256 constant MAX_HEIGHT = 32
+```
+
+
+### MAX_KEYS
+Bounds the bundle: each signature is ~2.4 KB of calldata and ~115k
+gas, so 32 keep a full-threshold transaction under the 128 KB public
+mempools relay and far under the per-transaction gas cap. A threshold
+no transaction can carry would brick a locked-down wallet.
+
+
+```solidity
+uint256 constant MAX_KEYS = 32
 ```
 
 
@@ -47,6 +63,13 @@ bytes32 constant EXECUTE_TYPEHASH =
 
 ```solidity
 bytes32 constant CANCEL_TYPEHASH = keccak256("HashSigCancel(address multisig,bytes32 hash)")
+```
+
+
+### CANCEL_WALLET_TYPEHASH
+
+```solidity
+bytes32 constant CANCEL_WALLET_TYPEHASH = keccak256("HashSigCancelWallet(address multisig,bytes32 txHash)")
 ```
 
 
@@ -120,12 +143,28 @@ function executeQueued(address multisig, address target, uint256 value, bytes ca
 
 ### cancel
 
-Cancels a queued entry. Immediate: at threshold hash-based
-signatures over a cancel digest, or when called by the wallet itself.
+Cancels an entry in this module's queue. Immediate: at threshold
+hash-based signatures over a cancel digest, or when called by the
+wallet itself. Refuses an entry that is not queued, so a late cancel
+fails loudly instead of reading as a success.
 
 
 ```solidity
 function cancel(address multisig, bytes32 hash, Sig[] calldata sigs) public;
+```
+
+### cancelWallet
+
+Cancels an entry in the WALLET's own timelock queue, immediately,
+at threshold hash-based signatures. Without it the only route to the
+wallet's `cancelQueued` would be `execute`, which waits at least the
+wallet's delay — so a transaction queued there by the ECDSA owners
+(before lockdown, or by whoever holds their keys) would always mature
+first. Calls nothing but `cancelQueued`.
+
+
+```solidity
+function cancelWallet(address multisig, bytes32 txHash, Sig[] calldata sigs) public;
 ```
 
 ### DOMAIN_SEPARATOR
@@ -150,6 +189,22 @@ function getExecuteHash(address multisig, address target, uint256 value, bytes c
 
 ```solidity
 function getCancelHash(address multisig, bytes32 hash) public view returns (bytes32);
+```
+
+### effectiveDelay
+
+The delay `execute` applies: the longer of the module's and the wallet's.
+
+
+```solidity
+function effectiveDelay(address multisig) public view returns (uint256);
+```
+
+### getCancelWalletHash
+
+
+```solidity
+function getCancelWalletHash(address multisig, bytes32 txHash) public view returns (bytes32);
 ```
 
 ### getKeys
@@ -241,6 +296,12 @@ event Queued(address indexed multisig, bytes32 indexed hash, uint256 eta);
 event Cancelled(address indexed multisig, bytes32 indexed hash);
 ```
 
+### WalletCancelled
+
+```solidity
+event WalletCancelled(address indexed multisig, bytes32 indexed txHash);
+```
+
 ## Errors
 ### InvalidSig
 
@@ -264,6 +325,12 @@ error InvalidConfig();
 
 ```solidity
 error NotReady(uint256 eta);
+```
+
+### NotQueued
+
+```solidity
+error NotQueued();
 ```
 
 ## Structs

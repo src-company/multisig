@@ -42,7 +42,7 @@ library HashSigSigner {
     }
 
     function secretKey(Signer memory k, uint256 leaf, uint256 i) internal pure returns (bytes32) {
-        return h3(k.secret, bytes32(leaf), bytes32(i));
+        return h3(k.secret, bytes32((uint256(1) << 248) | leaf), bytes32(i));
     }
 
     function digits(bytes32 md) internal pure returns (uint256[67] memory d) {
@@ -99,7 +99,7 @@ library HashSigSigner {
         bytes32 root = t[k.height][0];
         s.key = keyIndex;
         s.leaf = leaf;
-        s.r = h3(k.secret, bytes32(leaf), digest); // deterministic randomiser
+        s.r = h3(k.secret, bytes32((uint256(2) << 248) | leaf), digest); // deterministic randomiser
         uint256[67] memory d = digits(keccak256(abi.encode(s.r, k.seed, root, leaf, digest)));
         for (uint256 i; i < 67; ++i) {
             s.chain[i] = walk(k.seed, leaf, i, 0, d[i], secretKey(k, leaf, i));
@@ -180,13 +180,43 @@ contract HashSigExecutorTest is Test {
 
     /// @dev 2-of-2 ECDSA wallet with the module as executor, configured 2-of-3 PQ.
     function _deploy(uint32 pqDelay) internal returns (Multisig w) {
+        return _deployWith(0, pqDelay);
+    }
+
+    /// @dev As _deploy, with the wallet's own timelock set to `walletDelay`.
+    function _deployWith(uint32 walletDelay, uint32 pqDelay) internal returns (Multisig w) {
         address[] memory targets = new address[](1);
         uint256[] memory values = new uint256[](1);
         bytes[] memory datas = new bytes[](1);
         targets[0] = address(pq);
         datas[0] = abi.encodeCall(HashSigExecutor.configure, (_keyList(), 2, pqDelay));
-        w = Multisig(payable(factory.createWithCalls(_owners(), 0, 2, address(pq), nextSalt++, targets, values, datas)));
+        w = Multisig(
+            payable(factory.createWithCalls(_owners(), walletDelay, 2, address(pq), nextSalt++, targets, values, datas))
+        );
         vm.deal(address(w), 10 ether);
+    }
+
+    /// @dev The lockdown batch: the module's own address becomes the sole owner
+    /// at threshold 1, and each of `pending` (hashes in the wallet's own queue)
+    /// is cancelled in the same transaction.
+    function _lockdown(Multisig w, bytes32[] memory pending) internal view returns (bytes memory) {
+        uint256 n = 4 + pending.length;
+        address[] memory targets = new address[](n);
+        uint256[] memory values = new uint256[](n);
+        bytes[] memory datas = new bytes[](n);
+        address[] memory o = _owners();
+        datas[0] = abi.encodeCall(Multisig.addOwner, (address(pq)));
+        datas[1] = abi.encodeCall(Multisig.setThreshold, (1));
+        // Owner list after addOwner: SENTINEL -> pq -> o[0] -> o[1].
+        datas[2] = abi.encodeCall(Multisig.removeOwner, (o[0], o[1]));
+        datas[3] = abi.encodeCall(Multisig.removeOwner, (address(pq), o[0]));
+        for (uint256 i; i < pending.length; ++i) {
+            datas[4 + i] = abi.encodeCall(Multisig.cancelQueued, (pending[i]));
+        }
+        for (uint256 i; i < n; ++i) {
+            targets[i] = address(w);
+        }
+        return abi.encodeCall(Multisig.batch, (targets, values, datas));
     }
 
     function _sigs(bytes32 digest, uint256 a, uint256 la, uint256 b, uint256 lb)
@@ -496,10 +526,77 @@ contract HashSigExecutorTest is Test {
     /// @dev Execute signatures cannot be repurposed as a cancel, or vice versa.
     function test_cancel_revertExecuteDigest() public {
         Multisig w = _deploy(1 days);
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
         bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
-        HashSigExecutor.Sig[] memory s = _sigs(hash, 0, 0, 1, 0);
+        HashSigExecutor.Sig[] memory s = _sigs(hash, 0, 1, 1, 1);
         vm.expectRevert(HashSigExecutor.InvalidSig.selector);
         pq.cancel(address(w), hash, s);
+    }
+
+    // ───────── Wallet-queue cancel ─────────
+
+    /// @dev A drain queued in the wallet's own timelock by the ECDSA owners
+    /// (or whoever holds their keys) is stopped immediately by threshold
+    /// hash-based signatures — routing cancelQueued through execute would wait
+    /// out at least the same delay and land too late.
+    function test_cancelWallet_stopsEcdsaQueuedDrainInTime() public {
+        Multisig w = _deployWith(1 days, 0);
+        uint32 n0 = w.nonce();
+        w.execute(address(sink), 5 ether, "", _ecdsa(w, address(sink), 5 ether, ""));
+        bytes32 drain = w.getTransactionHash(address(sink), 5 ether, "", n0);
+        assertGt(w.queued(drain), 0);
+
+        vm.expectEmit(address(pq));
+        emit HashSigExecutor.WalletCancelled(address(w), drain);
+        pq.cancelWallet(address(w), drain, _sigs(pq.getCancelWalletHash(address(w), drain), 0, 0, 2, 0));
+        assertEq(w.queued(drain), 0);
+
+        vm.warp(block.timestamp + 1 days);
+        vm.expectRevert(abi.encodeWithSelector(Multisig.NotReady.selector, 0));
+        w.executeQueued(address(sink), 5 ether, "", n0);
+        assertEq(address(sink).balance, 0);
+    }
+
+    function test_cancelWallet_revertNotQueued() public {
+        Multisig w = _deployWith(1 days, 0);
+        bytes32 h = keccak256("nothing");
+        HashSigExecutor.Sig[] memory s = _sigs(pq.getCancelWalletHash(address(w), h), 0, 0, 1, 0);
+        vm.expectRevert(HashSigExecutor.NotQueued.selector);
+        pq.cancelWallet(address(w), h, s);
+    }
+
+    function test_cancelWallet_revertBadSigs() public {
+        Multisig w = _deployWith(1 days, 0);
+        uint32 n0 = w.nonce();
+        w.execute(address(sink), 1, "", _ecdsa(w, address(sink), 1, ""));
+        bytes32 drain = w.getTransactionHash(address(sink), 1, "", n0);
+        // Signatures over the module-queue cancel digest are not wallet-cancel signatures.
+        HashSigExecutor.Sig[] memory s = _sigs(pq.getCancelHash(address(w), drain), 0, 0, 1, 0);
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.cancelWallet(address(w), drain, s);
+        HashSigExecutor.Sig[] memory none;
+        vm.expectRevert(HashSigExecutor.InvalidSig.selector);
+        pq.cancelWallet(address(w), drain, none);
+    }
+
+    function test_cancel_revertNotQueued() public {
+        Multisig w = _deploy(1 days);
+        bytes32 h = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
+        HashSigExecutor.Sig[] memory s = _sigs(pq.getCancelHash(address(w), h), 0, 0, 1, 0);
+        vm.expectRevert(HashSigExecutor.NotQueued.selector);
+        pq.cancel(address(w), h, s);
+    }
+
+    /// @dev A cancel that arrives after execution fails loudly.
+    function test_cancel_revertAfterExecuted() public {
+        Multisig w = _deploy(1 days);
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        bytes32 h = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
+        vm.warp(block.timestamp + 1 days);
+        pq.executeQueued(address(w), address(sink), 1, "", 0);
+        HashSigExecutor.Sig[] memory s = _sigs(pq.getCancelHash(address(w), h), 1, 1, 2, 1);
+        vm.expectRevert(HashSigExecutor.NotQueued.selector);
+        pq.cancel(address(w), h, s);
     }
 
     // ───────── Configure ─────────
@@ -530,6 +627,20 @@ contract HashSigExecutorTest is Test {
         pq.configure(k, 2, 0);
     }
 
+    function test_configure_keyCap() public {
+        HashSigExecutor.Key[] memory k = new HashSigExecutor.Key[](33);
+        for (uint256 i; i < 33; ++i) {
+            k[i] = HashSigExecutor.Key(bytes32(0), bytes32(i + 1), 0);
+        }
+        vm.expectRevert(HashSigExecutor.InvalidConfig.selector);
+        pq.configure(k, 1, 0);
+        assembly ("memory-safe") {
+            mstore(k, 32)
+        }
+        pq.configure(k, 32, 0);
+        assertEq(pq.getKeys(address(this)).length, 32);
+    }
+
     function test_configure_revertHeightTooLarge() public {
         HashSigExecutor.Key[] memory k = _keyList();
         k[2].height = 33;
@@ -558,24 +669,11 @@ contract HashSigExecutorTest is Test {
     // ───────── Post-quantum lockdown ─────────
 
     /// @dev Rotating the ECDSA owner set to the module's own address — which has
-    /// no private key — leaves hash-based signatures as the only way in.
+    /// no private key — leaves hash-based signatures as the only way in. Every
+    /// ECDSA route is checked: execute, onchain approval, and ERC-1271.
     function test_lockdown_ecdsaPathClosed() public {
         Multisig w = _deploy(0);
-        bytes memory lock = abi.encodeCall(Multisig.addOwner, (address(pq)));
-        address[] memory targets = new address[](4);
-        uint256[] memory values = new uint256[](4);
-        bytes[] memory datas = new bytes[](4);
-        targets[0] = address(w);
-        targets[1] = address(w);
-        targets[2] = address(w);
-        targets[3] = address(w);
-        datas[0] = lock;
-        datas[1] = abi.encodeCall(Multisig.setThreshold, (1));
-        // Owner list after addOwner: SENTINEL -> pq -> first -> second.
-        address[] memory o = _owners();
-        datas[2] = abi.encodeCall(Multisig.removeOwner, (o[0], o[1]));
-        datas[3] = abi.encodeCall(Multisig.removeOwner, (address(pq), o[0]));
-        bytes memory data = abi.encodeCall(Multisig.batch, (targets, values, datas));
+        bytes memory data = _lockdown(w, new bytes32[](0));
         pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0));
 
         address[] memory now_ = w.getOwners();
@@ -583,14 +681,139 @@ contract HashSigExecutorTest is Test {
         assertEq(now_[0], address(pq));
         assertEq(w.threshold(), 1);
 
-        // The old ECDSA owners can no longer act.
-        bytes memory sig = _ecdsa(w, address(sink), 1, "");
+        // execute: an old owner's ECDSA signature no longer counts.
+        bytes32 hash = w.getTransactionHash(address(sink), 1, "", w.nonce());
+        (uint8 v, bytes32 r, bytes32 s_) = vm.sign(pk1, hash);
         vm.expectRevert(Multisig.InvalidSig.selector);
-        w.execute(address(sink), 1, "", sig);
+        w.execute(address(sink), 1, "", abi.encodePacked(r, s_, v));
+
+        // execute as sender (v = 0): an old owner is not an owner.
+        vm.prank(owner1);
+        vm.expectRevert(Multisig.InvalidSig.selector);
+        w.execute(address(sink), 1, "", abi.encodePacked(bytes32(uint256(uint160(owner1))), bytes32(0), uint8(0)));
+
+        // approve: refused outright.
+        vm.prank(owner1);
+        vm.expectRevert(Multisig.Unauthorized.selector);
+        w.approve(hash, true);
+
+        // ERC-1271: old owners cannot sign for the wallet.
+        bytes32 msgHash = keccak256("order");
+        bytes32 safe = keccak256(
+            abi.encodePacked(
+                "\x19\x01", w.DOMAIN_SEPARATOR(), keccak256(abi.encode(keccak256("SafeMessage(bytes32 hash)"), msgHash))
+            )
+        );
+        (v, r, s_) = vm.sign(pk1, safe);
+        vm.expectRevert(Multisig.InvalidSig.selector);
+        w.isValidSignature(msgHash, abi.encodePacked(r, s_, v));
 
         // Hash-based signatures still can.
         pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 1, 1));
         assertEq(address(sink).balance, 1);
+    }
+
+    /// @dev Positive control for the ERC-1271 check above: before lockdown the
+    /// same digest construction, signed by both owners, is accepted.
+    function test_lockdown_erc1271ControlBeforeLockdown() public {
+        Multisig w = _deploy(0);
+        bytes32 msgHash = keccak256("order");
+        bytes32 safe = keccak256(
+            abi.encodePacked(
+                "\x19\x01", w.DOMAIN_SEPARATOR(), keccak256(abi.encode(keccak256("SafeMessage(bytes32 hash)"), msgHash))
+            )
+        );
+        (uint256 a, uint256 b) = owner1 < owner2 ? (pk1, pk2) : (pk2, pk1);
+        (uint8 v1, bytes32 r1, bytes32 s1) = vm.sign(a, safe);
+        (uint8 v2, bytes32 r2, bytes32 s2) = vm.sign(b, safe);
+        assertEq(w.isValidSignature(msgHash, abi.encodePacked(r1, s1, v1, r2, s2, v2)), bytes4(0x1626ba7e));
+    }
+
+    /// @dev Why the lockdown batch must cancel the wallet's own queue: a
+    /// transaction the ECDSA owners queued BEFORE lockdown still executes after
+    /// it, because executeQueued does not re-check signatures.
+    function test_lockdown_pendingEcdsaQueueSurvivesUnlessCancelled() public {
+        Multisig w = _deployWith(1 days, 0);
+        uint32 n0 = w.nonce();
+        w.execute(address(sink), 5, "", _ecdsa(w, address(sink), 5, ""));
+        bytes32 pending = w.getTransactionHash(address(sink), 5, "", n0);
+        assertGt(w.queued(pending), 0);
+
+        bytes memory data = _lockdown(w, new bytes32[](0));
+        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0));
+        vm.warp(block.timestamp + 1 days);
+        pq.executeQueued(address(w), address(w), 0, data, 0);
+        assertEq(w.getOwners()[0], address(pq));
+
+        w.executeQueued(address(sink), 5, "", n0);
+        assertEq(address(sink).balance, 5);
+    }
+
+    function test_lockdown_cancelsPendingEcdsaQueue() public {
+        Multisig w = _deployWith(1 days, 0);
+        uint32 n0 = w.nonce();
+        w.execute(address(sink), 5, "", _ecdsa(w, address(sink), 5, ""));
+        bytes32[] memory pending = new bytes32[](1);
+        pending[0] = w.getTransactionHash(address(sink), 5, "", n0);
+
+        bytes memory data = _lockdown(w, pending);
+        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0));
+        vm.warp(block.timestamp + 1 days);
+        pq.executeQueued(address(w), address(w), 0, data, 0);
+
+        assertEq(w.queued(pending[0]), 0);
+        vm.expectRevert(abi.encodeWithSelector(Multisig.NotReady.selector, 0));
+        w.executeQueued(address(sink), 5, "", n0);
+    }
+
+    // ───────── Fit with the wallet's timelock ─────────
+
+    /// @dev The executor bypasses the wallet's timelock, so the module must not
+    /// shorten it: a module configured with no delay still waits out the wallet's.
+    function test_timelock_walletDelayApplies() public {
+        Multisig w = _deployWith(2 days, 0);
+        assertEq(pq.effectiveDelay(address(w)), 2 days);
+        bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        assertEq(address(sink).balance, 0);
+        assertEq(pq.queued(address(w), hash), block.timestamp + 2 days);
+
+        vm.warp(block.timestamp + 2 days - 1);
+        vm.expectRevert(abi.encodeWithSelector(HashSigExecutor.NotReady.selector, block.timestamp + 1));
+        pq.executeQueued(address(w), address(sink), 1, "", 0);
+        vm.warp(block.timestamp + 1);
+        pq.executeQueued(address(w), address(sink), 1, "", 0);
+        assertEq(address(sink).balance, 1);
+    }
+
+    function test_timelock_longerModuleDelayApplies() public {
+        Multisig w = _deployWith(1 days, 3 days);
+        assertEq(pq.effectiveDelay(address(w)), 3 days);
+        bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        assertEq(pq.queued(address(w), hash), block.timestamp + 3 days);
+    }
+
+    /// @dev Raising the wallet's delay through the module takes effect for later
+    /// actions, and the change itself waits out the delay in force when queued.
+    function test_timelock_walletDelayChangeIsItselfTimelocked() public {
+        Multisig w = _deployWith(1 days, 0);
+        bytes memory data = abi.encodeCall(Multisig.setDelay, (5 days));
+        pq.execute(address(w), address(w), 0, data, _execSigs(w, address(w), 0, data, 0, 0));
+        assertEq(w.delay(), 1 days);
+        vm.warp(block.timestamp + 1 days);
+        pq.executeQueued(address(w), address(w), 0, data, 0);
+        assertEq(w.delay(), 5 days);
+        assertEq(pq.effectiveDelay(address(w)), 5 days);
+    }
+
+    /// @dev Cancel stays immediate whatever the delay.
+    function test_timelock_cancelImmediateUnderWalletDelay() public {
+        Multisig w = _deployWith(2 days, 0);
+        pq.execute(address(w), address(sink), 1, "", _execSigs(w, address(sink), 1, "", 0, 0));
+        bytes32 hash = pq.getExecuteHash(address(w), address(sink), 1, "", 0);
+        pq.cancel(address(w), hash, _sigs(pq.getCancelHash(address(w), hash), 1, 1, 2, 1));
+        assertEq(pq.queued(address(w), hash), 0);
     }
 
     // ───────── Gas ─────────
@@ -603,5 +826,108 @@ contract HashSigExecutorTest is Test {
         g -= gasleft();
         emit log_named_uint("execute 2-of-3, height 3 (excl. calldata)", g);
         emit log_named_uint("calldata bytes per signature", abi.encode(s[0]).length);
+    }
+}
+
+/// @dev Exposes the assembly verifier's internals.
+contract HashSigInternals is HashSigExecutor {
+    function wotsLeaf(bytes32 seed, uint256 leaf, bytes32 md, bytes32[67] calldata chain)
+        external
+        pure
+        returns (bytes32)
+    {
+        return _wotsLeaf(seed, leaf, md, chain);
+    }
+
+    function merkleRoot(bytes32 seed, uint256 index, bytes32 node, bytes32[] calldata path)
+        external
+        pure
+        returns (bytes32)
+    {
+        return _merkleRoot(seed, index, node, path);
+    }
+}
+
+/// @dev Differential fuzzing: the assembly against a plain-Solidity rendering
+/// of the spec in the contract header, on arbitrary inputs — not only valid
+/// signatures, so a divergence on malformed input cannot hide.
+contract HashSigDifferentialTest is Test {
+    HashSigInternals internals;
+
+    function setUp() public {
+        internals = new HashSigInternals();
+    }
+
+    function _refLeaf(bytes32 seed, uint256 leaf, bytes32 md, bytes32[67] memory chain)
+        internal
+        pure
+        returns (bytes32)
+    {
+        uint256[67] memory d = HashSigSigner.digits(md);
+        bytes32[67] memory ends;
+        for (uint256 i; i < 67; ++i) {
+            ends[i] = HashSigSigner.walk(seed, leaf, i, d[i], 15, chain[i]);
+        }
+        return keccak256(abi.encodePacked(seed, bytes32((uint256(1) << 248) | (leaf << 64)), ends));
+    }
+
+    function _refRoot(bytes32 seed, uint256 index, bytes32 node, bytes32[] memory path)
+        internal
+        pure
+        returns (bytes32)
+    {
+        for (uint256 l; l < path.length; ++l) {
+            uint256 parent = index >> 1;
+            node = index & 1 == 0
+                ? HashSigSigner.node(seed, l + 1, parent, node, path[l])
+                : HashSigSigner.node(seed, l + 1, parent, path[l], node);
+            index = parent;
+        }
+        return node;
+    }
+
+    function testFuzz_wotsLeafMatchesReference(bytes32 seed, uint32 leaf, bytes32 md, bytes32[67] calldata chain)
+        public
+        view
+    {
+        assertEq(internals.wotsLeaf(seed, leaf, md, chain), _refLeaf(seed, leaf, md, chain));
+    }
+
+    /// @dev Extreme digests: all-zero digits walk every chain the full 15 steps
+    /// with the maximum checksum; all-15 digits walk none but the checksum chains.
+    function test_wotsLeafExtremeDigests() public view {
+        bytes32[67] memory chain;
+        for (uint256 i; i < 67; ++i) {
+            chain[i] = keccak256(abi.encode(i));
+        }
+        bytes32[3] memory mds = [bytes32(0), bytes32(type(uint256).max), bytes32(uint256(0xF0F0) << 240)];
+        for (uint256 k; k < 3; ++k) {
+            assertEq(internals.wotsLeaf(bytes32("s"), 7, mds[k], chain), _refLeaf(bytes32("s"), 7, mds[k], chain));
+        }
+    }
+
+    function testFuzz_merkleRootMatchesReference(bytes32 seed, uint256 index, bytes32 node, bytes32[] memory path)
+        public
+        view
+    {
+        if (path.length > 32) {
+            assembly ("memory-safe") {
+                mstore(path, 32)
+            }
+        }
+        index = path.length == 0 ? 0 : index % (1 << path.length);
+        assertEq(internals.merkleRoot(seed, index, node, path), _refRoot(seed, index, node, path));
+    }
+
+    function test_merkleRootMaxHeight() public view {
+        bytes32[] memory path = new bytes32[](32);
+        for (uint256 i; i < 32; ++i) {
+            path[i] = keccak256(abi.encode("p", i));
+        }
+        uint256 last = (uint256(1) << 32) - 1;
+        assertEq(
+            internals.merkleRoot(bytes32("s"), last, bytes32("n"), path),
+            _refRoot(bytes32("s"), last, bytes32("n"), path)
+        );
     }
 }
