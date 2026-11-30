@@ -1,0 +1,261 @@
+// PQExec — client for PQExecutor (src/mods/PQExecutor.sol).
+//
+// EXPERIMENTAL, like the module. Testnet only until audited.
+//
+// PQExecutor is the wallet's one executor for every post-quantum scheme: each
+// key names a verifier contract and its public-key bytes, and signatures are
+// the bytes that verifier documents. This file knows the executor; the
+// scheme files sign:
+//   dapp/hashsig.js   — WOTS/XMSS (stateful), HashSig.encodePublicKey/encodeSignature
+//   dapp/slhdsa.min.js — SLH-DSA-SHA2-128s (stateless, FIPS 205)
+//   dapp/targetsum.js  — target-sum Winternitz XMSS (stateful)
+//
+// THE SAFE DEFAULT. Users should not have to choose schemes. safeDefault*()
+// builds the posture we recommend, in one transaction:
+//   - one stateless SLH-DSA key per owner (no one-time-key state to lose),
+//   - hybrid mode: the owners' existing ECDSA wallets must ALSO sign, so a bug
+//     in the new code alone cannot move funds,
+//   - lockdown: the executor becomes the wallet's only owner, so the wallet's
+//     own ECDSA path cannot bypass any of this,
+//   - the wallet's timelock and both immediate cancels, as PQExecutor provides.
+// EIP-7702 accounts cannot be locked down (their EOA key stays ECDSA); do not
+// offer the upgrade plan to them.
+//
+// Depends on the vendored ethers (AbiCoder, Interface, TypedDataEncoder,
+// keccak256) and, for packEcdsa, on dapp/hashsig.js.
+
+(function (root) {
+  'use strict';
+
+  const KEY_TUPLE = 'tuple(address verifier, bytes publicKey)';
+  const STORED_KEY_TUPLE = 'tuple(address verifier, bytes32 id, bytes publicKey)';
+  const SIG_TUPLE = 'tuple(uint256 key, bytes signature)';
+
+  const ABI = [
+    'function configure(' + KEY_TUPLE + '[] keys, uint16 threshold, uint32 delay, address[] ecdsaSigners, uint16 ecdsaThreshold)',
+    'function execute(address multisig, address target, uint256 value, bytes data, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce)',
+    'function cancel(address multisig, bytes32 hash, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function cancelWallet(address multisig, bytes32 txHash, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function effectiveDelay(address multisig) view returns (uint256)',
+    'function configs(address multisig) view returns (uint16 threshold, uint32 delay, uint32 nonce, uint16 ecdsaThreshold)',
+    'function getKeys(address multisig) view returns (' + STORED_KEY_TUPLE + '[])',
+    'function getEcdsaSigners(address multisig) view returns (address[])',
+    'function isEcdsaSigner(address multisig, address signer) view returns (bool)',
+    'function queued(address multisig, bytes32 hash) view returns (uint256)',
+    'function isUsed(bytes32 id, uint256 index) view returns (bool)',
+    'function keyId(address verifier, bytes publicKey) pure returns (bytes32)',
+    'function getExecuteHash(address multisig, address target, uint256 value, bytes data, uint32 nonce) view returns (bytes32)',
+    'function getCancelHash(address multisig, bytes32 hash) view returns (bytes32)',
+    'function getCancelWalletHash(address multisig, bytes32 txHash) view returns (bytes32)',
+    'event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 delay)',
+    'event HybridConfigured(address indexed multisig, uint256 signers, uint16 ecdsaThreshold)',
+    'event Executed(address indexed multisig, bytes32 indexed hash, uint32 nonce)',
+    'event Queued(address indexed multisig, bytes32 indexed hash, uint256 eta)',
+    'event Cancelled(address indexed multisig, bytes32 indexed hash)',
+    'event WalletCancelled(address indexed multisig, bytes32 indexed txHash)',
+  ];
+
+  // The wallet functions the plans call (src/Multisig.sol).
+  const WALLET_ABI = [
+    'function batch(address[] targets, uint256[] values, bytes[] datas)',
+    'function setExecutor(address executor)',
+    'function addOwner(address owner)',
+    'function removeOwner(address prevOwner, address owner)',
+    'function setThreshold(uint256 threshold)',
+    'function cancelQueued(bytes32 hash)',
+    'function getOwners() view returns (address[])',
+    'function threshold() view returns (uint16)',
+    'function delay() view returns (uint32)',
+    'function executor() view returns (address)',
+  ];
+
+  const FACTORY_ABI = [
+    'function createWithCalls(address[] owners, uint32 delay, uint256 threshold, address executor, uint256 salt, address[] targets, uint256[] values, bytes[] datas) returns (address)',
+  ];
+
+  const MAX_KEYS = 32;
+
+  function ethers() {
+    if (!root.ethers) throw new Error('PQExec: ethers not loaded');
+    return root.ethers;
+  }
+
+  function coder() {
+    return ethers().AbiCoder.defaultAbiCoder();
+  }
+
+  /** The id PQExecutor gives a key: keccak256(abi.encode(verifier, publicKey)). */
+  function keyId(verifier, publicKey) {
+    return ethers().keccak256(coder().encode(['address', 'bytes'], [verifier, publicKey]));
+  }
+
+  /**
+   * Orders keys as configure() requires (strictly ascending id) and refuses
+   * duplicates. Each input may carry an `owner` label; the result keeps it, and
+   * a key's position in the result is the `key` index its signatures use.
+   */
+  function sortKeys(keys) {
+    if (!Array.isArray(keys) || keys.length === 0) throw new Error('PQExec: no keys');
+    if (keys.length > MAX_KEYS) throw new Error('PQExec: at most ' + MAX_KEYS + ' keys');
+    const out = keys.map((k) => Object.assign({}, k, { id: keyId(k.verifier, k.publicKey) }));
+    out.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+    for (let i = 1; i < out.length; i++) if (out[i].id === out[i - 1].id) throw new Error('PQExec: duplicate key');
+    return out;
+  }
+
+  /** Orders signatures by key index and refuses two from one key. */
+  function bundle(sigs) {
+    const out = sigs.slice().sort((a, b) => a.key - b.key);
+    for (let i = 1; i < out.length; i++) if (out[i].key === out[i - 1].key) throw new Error('PQExec: two signatures from one key');
+    return out;
+  }
+
+  function sortAddresses(list) {
+    const out = list.slice().sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
+    for (let i = 1; i < out.length; i++) if (BigInt(out[i]) === BigInt(out[i - 1])) throw new Error('PQExec: duplicate signer');
+    return out;
+  }
+
+  /** configure() calldata, with keys and ECDSA signers put in contract order. */
+  function configureData(p) {
+    const keys = sortKeys(p.keys);
+    const threshold = p.threshold;
+    if (!Number.isInteger(threshold) || threshold < 1 || threshold > keys.length) throw new Error('PQExec: bad threshold');
+    const signers = p.ecdsaSigners ? sortAddresses(p.ecdsaSigners) : [];
+    const et = p.ecdsaThreshold || 0;
+    if (et > signers.length || (et === 0 && signers.length) || signers.length > MAX_KEYS) throw new Error('PQExec: bad ECDSA threshold');
+    const iface = new (ethers().Interface)(ABI);
+    return {
+      keys,
+      data: iface.encodeFunctionData('configure', [
+        keys.map((k) => ({ verifier: k.verifier, publicKey: k.publicKey })), threshold, p.delay || 0, signers, et,
+      ]),
+    };
+  }
+
+  // ── typed data and digests ────────────────────────────────────────────
+
+  function domain(chainId, executor) {
+    return { name: 'PQExecutor', version: '1', chainId, verifyingContract: executor };
+  }
+
+  /** { domain, types, primaryType, message } for PQExecutor.execute. */
+  function executeTypedData(p) {
+    return {
+      domain: domain(p.chainId, p.executor),
+      types: { PQExecute: [
+        { name: 'multisig', type: 'address' }, { name: 'target', type: 'address' },
+        { name: 'value', type: 'uint256' }, { name: 'data', type: 'bytes' }, { name: 'nonce', type: 'uint32' },
+      ] },
+      primaryType: 'PQExecute',
+      message: { multisig: p.multisig, target: p.target, value: p.value, data: p.data, nonce: p.nonce },
+    };
+  }
+
+  function cancelTypedData(p) {
+    return {
+      domain: domain(p.chainId, p.executor),
+      types: { PQCancel: [{ name: 'multisig', type: 'address' }, { name: 'hash', type: 'bytes32' }] },
+      primaryType: 'PQCancel',
+      message: { multisig: p.multisig, hash: p.hash },
+    };
+  }
+
+  function cancelWalletTypedData(p) {
+    return {
+      domain: domain(p.chainId, p.executor),
+      types: { PQCancelWallet: [{ name: 'multisig', type: 'address' }, { name: 'txHash', type: 'bytes32' }] },
+      primaryType: 'PQCancelWallet',
+      message: { multisig: p.multisig, txHash: p.txHash },
+    };
+  }
+
+  function hashTyped(t) {
+    return ethers().TypedDataEncoder.hash(t.domain, t.types, t.message);
+  }
+
+  // ── the safe default ──────────────────────────────────────────────────
+
+  /**
+   * A new wallet, born locked down: its only owner is the executor (threshold
+   * 1), the executor is installed, and configure() runs at creation. Every
+   * action then needs `threshold` post-quantum signatures AND, in hybrid
+   * mode, `ecdsaThreshold` ECDSA signatures from `ecdsaSigners`.
+   *
+   * p: { factory, executor, keys, threshold, ecdsaSigners, ecdsaThreshold,
+   *      walletDelay, moduleDelay, salt }
+   * Returns { to, data, keys } — keys in contract order (signature indexes).
+   */
+  function safeDefaultNewWallet(p) {
+    if (!p.ecdsaSigners || !p.ecdsaSigners.length) throw new Error('PQExec: the safe default is hybrid; pass ecdsaSigners');
+    const cfg = configureData({
+      keys: p.keys, threshold: p.threshold, delay: p.moduleDelay || 0,
+      ecdsaSigners: p.ecdsaSigners, ecdsaThreshold: p.ecdsaThreshold,
+    });
+    const iface = new (ethers().Interface)(FACTORY_ABI);
+    return {
+      to: p.factory,
+      keys: cfg.keys,
+      data: iface.encodeFunctionData('createWithCalls', [
+        [p.executor], p.walletDelay || 0, 1, p.executor, p.salt || 0, [p.executor], [0], [cfg.data],
+      ]),
+    };
+  }
+
+  /**
+   * Moves an existing wallet to the safe default in one batch, to be proposed
+   * through the wallet's normal flow (its current owners sign it; it waits out
+   * the wallet's timelock like anything else). In order:
+   *   configure the executor for this wallet, install it as executor, add it
+   *   as owner, set threshold 1, remove every current owner, and cancel each
+   *   pending entry in the wallet's own queue (executeQueued does not re-check
+   *   signatures, so a transaction queued before lockdown would still run).
+   *
+   * Hybrid defaults to the wallet's current owners and threshold, so the same
+   * people keep signing with their existing wallets alongside their new keys.
+   *
+   * p: { wallet, executor, owners (wallet.getOwners() order), walletThreshold,
+   *      keys, threshold, ecdsaSigners?, ecdsaThreshold?, moduleDelay?, pending? }
+   * Returns { to, value, data, keys }.
+   */
+  function safeDefaultUpgrade(p) {
+    const owners = p.owners || [];
+    if (!owners.length) throw new Error('PQExec: pass the wallet\'s current owners, in getOwners() order');
+    if (owners.some((o) => BigInt(o) === BigInt(p.executor))) throw new Error('PQExec: the executor is already an owner');
+    const ecdsaSigners = p.ecdsaSigners || owners;
+    const ecdsaThreshold = p.ecdsaThreshold || p.walletThreshold;
+    if (!ecdsaThreshold) throw new Error('PQExec: the safe default is hybrid; pass walletThreshold or ecdsaThreshold');
+    const cfg = configureData({
+      keys: p.keys, threshold: p.threshold, delay: p.moduleDelay || 0, ecdsaSigners, ecdsaThreshold,
+    });
+    const w = new (ethers().Interface)(WALLET_ABI);
+    const targets = [], datas = [];
+    const call = (to, data) => { targets.push(to); datas.push(data); };
+    call(p.executor, cfg.data);
+    call(p.wallet, w.encodeFunctionData('setExecutor', [p.executor]));
+    call(p.wallet, w.encodeFunctionData('addOwner', [p.executor]));
+    call(p.wallet, w.encodeFunctionData('setThreshold', [1]));
+    // addOwner puts the executor at the head: SENTINEL -> executor -> owners[0] -> ...
+    // so each current owner, removed in list order, follows the executor.
+    for (const o of owners) call(p.wallet, w.encodeFunctionData('removeOwner', [p.executor, o]));
+    for (const h of p.pending || []) call(p.wallet, w.encodeFunctionData('cancelQueued', [h]));
+    return {
+      to: p.wallet,
+      value: 0,
+      keys: cfg.keys,
+      data: w.encodeFunctionData('batch', [targets, targets.map(() => 0), datas]),
+    };
+  }
+
+  root.PQExec = {
+    ABI, WALLET_ABI, FACTORY_ABI, MAX_KEYS,
+    keyId, sortKeys, bundle, configureData,
+    executeTypedData, cancelTypedData, cancelWalletTypedData,
+    executeDigest: (p) => hashTyped(executeTypedData(p)),
+    cancelDigest: (p) => hashTyped(cancelTypedData(p)),
+    cancelWalletDigest: (p) => hashTyped(cancelWalletTypedData(p)),
+    packEcdsa: (entries) => root.HashSig.packEcdsa(entries),
+    safeDefaultNewWallet, safeDefaultUpgrade,
+  };
+})(typeof globalThis !== 'undefined' ? globalThis : this);
