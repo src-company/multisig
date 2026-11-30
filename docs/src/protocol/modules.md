@@ -272,6 +272,59 @@ The module occupies the single executor slot, so it cannot run alongside
 `TimelockExecutor` without a router. Do **not** deploy it at a vanity `0x1111`
 address.
 
+### Deploying
+
+`script/DeployHashSigExecutor.s.sol` deploys through SafeSummoner, like the rest
+of the suite. The address therefore depends only on the salt and the init code,
+and is the same on every chain. The script:
+
+- **Refuses mainnet.** It runs only on Sepolia, Base Sepolia and a local node
+  unless `ALLOW_MAINNET=true`.
+- **Refuses guard-marked addresses.** It will not deploy to a `0x1111`-marked
+  address.
+- **Is safe to re-run.** If the predicted address already has code, it does
+  nothing.
+
+```bash
+# dry run: prints the predicted address, sends nothing
+forge script script/DeployHashSigExecutor.s.sol --rpc-url $SEPOLIA_RPC
+# broadcast
+forge script script/DeployHashSigExecutor.s.sol --rpc-url $SEPOLIA_RPC --broadcast --account <keystore>
+```
+
+Set `SALT` (bytes32) to choose a different address.
+
+### Signing in the browser
+
+`dapp/hashsig.js` is the browser signer and verifier. It is not wired into the
+interface yet. It defines a `HashSig` global next to the vendored ethers:
+
+```js
+const key = HashSig.generate({ height: 10 });        // 1024 signatures, ~6 s
+HashSig.publicKey(key);                              // { seed, root, height } for configure()
+const { sig, key: next } = await HashSig.sign(key, digest, {
+  keyIndex,                                          // position in the wallet's key list
+  persist: async (k) => save(k),                     // awaited BEFORE the signature exists
+});
+HashSig.verify(HashSig.publicKey(key), digest, sig); // off-chain mirror of the contract
+HashSig.executeDigest({ chainId, module, multisig, target, value, data, nonce });
+```
+
+`sign` awaits `persist` with the advanced counter before it computes anything.
+If `persist` throws, no signature exists. `syncWithChain` moves the counter
+past leaves the chain reports burned. `skip` adds a safety margin after
+restoring from a backup.
+
+A key is plain JSON, about 140 KB at height 10. Most of that is the cached
+public tree. Its `secret` field is the only secret.
+
+`test/fixtures/hashsig-vector.json` keeps the two implementations in step:
+
+- `test/hashsig.test.js` regenerates it from the JS signer and requires the
+  committed file to match.
+- `test/HashSigVectors.t.sol` checks it against the contract's digests, against
+  the Solidity reference signer, and against the on-chain verifier.
+
 ## Reference
 
 Generated per-contract APIs for all of these are in the
