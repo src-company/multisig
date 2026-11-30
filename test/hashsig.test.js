@@ -158,12 +158,13 @@ test('a corrupt counter or tree is refused before any leaf is spent', async () =
     { ...KEY, v: 2 },
     { ...KEY, root: KEY.tree[0][0] },
     { ...KEY, tree: KEY.tree.slice(0, 3) },
+    { ...KEY, scheme: 'targetsum' },
   ];
   for (const [i, k] of bad.entries()) {
     let persisted = false;
     await assert.rejects(
       HashSig.sign(k, id('corrupt'), { keyIndex: 0, persist: async () => { persisted = true; } }),
-      /corrupt|format|tree/,
+      /corrupt|format|tree|not a WOTS key/,
       'case ' + i
     );
     assert.strictEqual(persisted, false, 'case ' + i);
@@ -311,6 +312,24 @@ test('skip advances and clamps at capacity', () => {
   assert.strictEqual(HashSig.skip(KEY, 100).next, 8);
 });
 
+test('skip and syncWithChain only ever move the counter forward', async () => {
+  const at3 = HashSig.skip(KEY, 3);
+  for (const n of [-1, -3, 1.5, NaN, '2']) assert.throws(() => HashSig.skip(at3, n), /non-negative/);
+  for (const w of [0, -1, 2.5]) await assert.rejects(HashSig.syncWithChain(KEY, async () => false, w), /window/);
+});
+
+test('one secret under two seeds or heights gives unrelated one-time keys', async () => {
+  const a = HashSig.generate({ height: 3, secret: KEY.secret, seed: id('another seed') });
+  const b = HashSig.generate({ height: 2, secret: KEY.secret, seed: KEY.seed });
+  const d = id('reuse');
+  const sa = (await HashSig.sign(a, d, { keyIndex: 0, persist: noop })).sig;
+  const sk = (await HashSig.sign(KEY, d, { keyIndex: 0, persist: noop })).sig;
+  const sb = (await HashSig.sign(b, d, { keyIndex: 0, persist: noop })).sig;
+  // Same leaf, same digest: with a shared secret derivation these chains would coincide.
+  assert.notDeepStrictEqual(plain(sa.chain), plain(sk.chain));
+  assert.notDeepStrictEqual(plain(sb.chain), plain(sk.chain));
+});
+
 // ── contract surface ───────────────────────────────────────────────────
 
 test('ABI parses and encodes an execute call with a signature bundle', async () => {
@@ -389,6 +408,7 @@ async function buildVector() {
     cancelDigest: cancel,
     cancelWalletDigest: cancelWallet,
     sig,
+    pq: { publicKey: HashSig.encodePublicKey(KEY), signature: HashSig.encodeSignature(sig) },
     extra,
   });
 }

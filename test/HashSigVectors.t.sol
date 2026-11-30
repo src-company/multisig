@@ -5,6 +5,7 @@ import "forge-std/Test.sol";
 import "../src/mods/HashSigExecutor.sol";
 import {HashSigSigner} from "./HashSigExecutor.t.sol";
 import {DeployHashSigExecutor} from "../script/DeployHashSigExecutor.s.sol";
+import {WotsXmssVerifier} from "../src/mods/verifiers/WotsXmssVerifier.sol";
 
 /// @dev Exposes signature verification without a wallet behind it.
 contract HashSigHarness is HashSigExecutor {
@@ -73,6 +74,18 @@ contract HashSigVectorsTest is Test {
             vm.parseJsonAddress(json, ".exec.multisig"), vm.parseJsonBytes32(json, ".digest")
         );
         assertEq(digest, vm.parseJsonBytes32(json, ".cancelWalletDigest"));
+    }
+
+    /// @dev The browser's PQExecutor encodings verify on WotsXmssVerifier.
+    function test_vector_pqEncodingVerifies() public {
+        WotsXmssVerifier v = new WotsXmssVerifier();
+        (bool ok, uint256 leaf) = v.verify(
+            vm.parseJsonBytes(json, ".pq.publicKey"),
+            vm.parseJsonBytes32(json, ".digest"),
+            vm.parseJsonBytes(json, ".pq.signature")
+        );
+        assertTrue(ok);
+        assertEq(leaf, vm.parseJsonUint(json, ".sig.leaf"));
     }
 
     function test_vector_keyMatchesSolidityReference() public view {

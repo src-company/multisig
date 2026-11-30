@@ -23,10 +23,20 @@ Regenerate them with `docs/regen.sh`; see `docs/README.md`.
 | [`SpendingAllowance`](src/mods/SpendingAllowance.sol/contract.SpendingAllowance.md) | `src/mods/SpendingAllowance.sol` | Executor — periodic ETH allowance for one spender |
 | [`SocialRecovery`](src/mods/SocialRecovery.sol/contract.SocialRecovery.md) | `src/mods/SocialRecovery.sol` | Executor — guardian propose/finalize with its own delay |
 | [`DeadmanSwitch`](src/mods/DeadmanSwitch.sol/contract.DeadmanSwitch.md) | `src/mods/DeadmanSwitch.sol` | Post-guard + executor — beneficiary sweep after inactivity |
-| [`HashSigExecutor`](src/mods/HashSigExecutor.sol/contract.HashSigExecutor.md) | `src/mods/HashSigExecutor.sol` | Executor (experimental) — threshold of hash-based (WOTS/XMSS-style) signatures, own delay |
+| [`PQExecutor`](src/mods/PQExecutor.sol/contract.PQExecutor.md) | `src/mods/PQExecutor.sol` | Executor (experimental) — post-quantum signatures through pluggable verifiers; hybrid mode, batch cancels, immediate lockdown |
+| [`HashSigExecutor`](src/mods/HashSigExecutor.sol/contract.HashSigExecutor.md) | `src/mods/HashSigExecutor.sol` | Executor (superseded by `PQExecutor`) — threshold of WOTS/XMSS signatures |
+
+## Verifiers
+
+| Contract | Source | Scheme |
+|---|---|---|
+| [`SlhDsaSha2_128sVerifier`](src/mods/verifiers/SlhDsaSha2_128sVerifier.sol/contract.SlhDsaSha2_128sVerifier.md) | `src/mods/verifiers/SlhDsaSha2_128sVerifier.sol` | SLH-DSA-SHA2-128s (FIPS 205), stateless |
+| [`TargetSumXmssVerifier`](src/mods/verifiers/TargetSumXmssVerifier.sol/contract.TargetSumXmssVerifier.md) | `src/mods/verifiers/TargetSumXmssVerifier.sol` | Target-sum Winternitz XMSS, stateful |
+| [`WotsXmssVerifier`](src/mods/verifiers/WotsXmssVerifier.sol/contract.WotsXmssVerifier.md) | `src/mods/verifiers/WotsXmssVerifier.sol` | WOTS w=16 XMSS, stateful |
 
 ## Interfaces
 
 | Interface | Source | Description |
 |---|---|---|
 | [`IMultisig`](src/mods/interfaces/IMultisig.sol/interface.IMultisig.md) | `src/mods/interfaces/IMultisig.sol` | The subset of the wallet that modules call |
+| [`IPQVerifier`](src/mods/interfaces/IPQVerifier.sol/interface.IPQVerifier.md) | `src/mods/interfaces/IPQVerifier.sol` | The interface PQExecutor verifiers implement |

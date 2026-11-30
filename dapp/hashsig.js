@@ -13,8 +13,9 @@
 //   message:     md = keccak256(abi.encode(r, seed, root, leaf, digest))
 //
 // Secret derivation is this file's choice, not the contract's (the contract
-// never sees it): sk(leaf, i) = keccak256(secret ‖ (1 << 248 | leaf) ‖ i), and
-// the per-signature randomiser r = keccak256(secret ‖ (2 << 248 | leaf) ‖ digest).
+// never sees it). From the key's master m = keccak256(secret ‖ seed ‖ height):
+// sk(leaf, i) = keccak256(m ‖ (1 << 248 | leaf) ‖ i), and the per-signature
+// randomiser r = keccak256(m ‖ (2 << 248 | leaf) ‖ digest).
 // The tag bytes keep the two apart: without them a digest equal to a small
 // integer would make r a chain secret. The Solidity
 // reference signer in test/HashSigExecutor.t.sol derives the same way, which is
@@ -219,6 +220,20 @@
     return keccakInto(SK, 0, 96, new Uint8Array(32), 0);
   }
 
+  /**
+   * The per-key master secret every one-time secret derives from:
+   * keccak256(secret ‖ seed ‖ height). Binding the seed and height means a
+   * secret reused for another key (a new seed, or another height) still gives
+   * unrelated one-time keys, instead of sharing them across two counters.
+   */
+  function deriveMaster(secret, seed, height) {
+    const b = new Uint8Array(96);
+    b.set(secret, 0);
+    b.set(seed, 32);
+    putU32(b, 92, height);
+    return keccak256(b);
+  }
+
   function randomiser(secret, leaf, digest) {
     const b = new Uint8Array(96);
     b.set(secret, 0);
@@ -326,9 +341,10 @@
     const secret = opts.secret ? fromHex(opts.secret, 32) : randomBytes32();
     const seed = opts.seed ? fromHex(opts.seed, 32) : randomBytes32();
     const n = 2 ** height;
+    const master = deriveMaster(secret, seed, height);
     let level = new Array(n);
     for (let j = 0; j < n; j++) {
-      level[j] = leafPublicKey(secret, seed, j);
+      level[j] = leafPublicKey(master, seed, j);
       if (opts.onProgress) opts.onProgress(j + 1, n);
     }
     const tree = [level.map(toHex)];
@@ -371,6 +387,7 @@
   /** Refuses a key whose state is malformed rather than signing with it. */
   function checkKey(key) {
     if (!key || key.v !== 1) throw new Error('HashSig: unknown key format');
+    if (key.scheme !== undefined && key.scheme !== 'wots') throw new Error('HashSig: this is a ' + key.scheme + ' key, not a WOTS key');
     checkHeight(key.height);
     if (!Number.isInteger(key.next) || key.next < 0 || key.next > 2 ** key.height) {
       throw new Error('HashSig: key counter is corrupt; restore it, then syncWithChain and skip a margin');
@@ -381,8 +398,8 @@
   }
 
   function signLeaf(key, keyIndex, leaf, digestHex) {
-    const secret = fromHex(key.secret, 32);
     const seed = fromHex(key.seed, 32);
+    const secret = deriveMaster(fromHex(key.secret, 32), seed, key.height);
     const rootHash = fromHex(key.root, 32);
     const digest = fromHex(digestHex, 32);
     const r = randomiser(secret, leaf, digest);
@@ -455,6 +472,7 @@
   async function syncWithChain(key, isLeafUsed, window) {
     checkKey(key);
     window = window === undefined ? 64 : window;
+    if (!Number.isInteger(window) || window < 1) throw new Error('HashSig: window must be a positive integer');
     const end = Math.min(2 ** key.height, key.next + window);
     let next = key.next;
     for (let leaf = key.next; leaf < end; leaf++) {
@@ -465,6 +483,9 @@
 
   /** Burns `n` leaves locally without signing — the safety margin after a restore. */
   function skip(key, n) {
+    checkKey(key);
+    // Only ever forward: a negative margin would rewind the counter onto spent leaves.
+    if (!Number.isInteger(n) || n < 0) throw new Error('HashSig: skip needs a non-negative integer');
     return Object.assign({}, key, { next: Math.min(2 ** key.height, key.next + n) });
   }
 
@@ -612,10 +633,25 @@
     return hashTyped(cancelWalletTypedData(p));
   }
 
+  // PQExecutor encodings for this scheme (src/mods/verifiers/WotsXmssVerifier.sol):
+  // the same keys and signatures as HashSigExecutor, as ABI-encoded bytes.
+
+  /** publicKey bytes for a PQExecutor KeyInput: abi.encode(seed, root, uint8 height). */
+  function encodePublicKey(key) {
+    return root.ethers.AbiCoder.defaultAbiCoder().encode(['bytes32', 'bytes32', 'uint8'], [key.seed, key.root, key.height]);
+  }
+
+  /** signature bytes for a PQExecutor Sig: abi.encode(leaf, r, bytes32[67] chain, bytes32[] path). */
+  function encodeSignature(sig) {
+    return root.ethers.AbiCoder.defaultAbiCoder().encode(
+      ['uint256', 'bytes32', 'bytes32[67]', 'bytes32[]'], [sig.leaf, sig.r, sig.chain, sig.path]
+    );
+  }
+
   root.HashSig = {
     W, LEN, MAX_HEIGHT, ABI,
     generate, publicKey, remaining, reserve, status, sign, syncWithChain, skip, verify, bundle,
-    packEcdsa, executeTypedData, cancelTypedData, cancelWalletTypedData,
+    packEcdsa, executeTypedData, cancelTypedData, cancelWalletTypedData, encodePublicKey, encodeSignature,
     executeDigest, cancelDigest, cancelWalletDigest,
     keccak256, toHex, fromHex,
     _internal: { walk, digits, messageHash, forgetIssued: () => issued.clear() }, // for tests
