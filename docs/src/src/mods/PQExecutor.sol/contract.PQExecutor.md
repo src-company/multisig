@@ -61,12 +61,33 @@ uint256 constant MAX_PUBLIC_KEY = 256
 
 
 ### MAX_KEYS
-Bounds the bundle. A threshold no transaction can carry would brick
-a locked-down wallet; see the note on bundle size above.
+At most this many keys (and ECDSA signers) per wallet.
 
 
 ```solidity
 uint256 constant MAX_KEYS = 32
+```
+
+
+### MAX_THRESHOLD
+At most this many post-quantum signatures per bundle. A threshold
+no transaction can carry would brick a locked-down wallet: an
+SLH-DSA-SHA2-128s signature costs ~1.1M gas with its calldata, and the
+per-transaction gas cap is 2^24 (EIP-7825), so 12 leaves headroom for
+the rest of the call — and keeps the bundle under the ~128 KB relay limit.
+
+
+```solidity
+uint256 constant MAX_THRESHOLD = 12
+```
+
+
+### SENTINEL
+The wallet's owner-list sentinel (src/Multisig.sol).
+
+
+```solidity
+address constant SENTINEL = address(1)
 ```
 
 
@@ -141,6 +162,13 @@ mapping(address multisig => address[]) internal _ecdsaSigners
 
 ```solidity
 mapping(address multisig => mapping(address signer => bool)) public isEcdsaSigner
+```
+
+
+### ecdsaApproved
+
+```solidity
+mapping(address multisig => mapping(address signer => mapping(bytes32 hash => bool))) public ecdsaApproved
 ```
 
 
@@ -281,7 +309,7 @@ function cancelWallet(address multisig, bytes32[] calldata txHashes, Sig[] calld
 ### lockWallet
 
 Locks the wallet down IMMEDIATELY at threshold: this module becomes
-its sole owner (threshold 1) and every current owner is removed, so the
+its sole owner (threshold 1) and every other owner is removed, so the
 wallet's ECDSA path cannot act again. It moves no funds, and anything
 that does still waits out the wallet's timelock. Consumes the nonce.
 Already-queued wallet entries are not touched — clear them with
@@ -290,6 +318,60 @@ Already-queued wallet entries are not touched — clear them with
 
 ```solidity
 function lockWallet(address multisig, Sig[] calldata sigs, bytes calldata ecdsa) public;
+```
+
+### lockSelf
+
+The same lockdown, called by the wallet on itself — e.g. as the
+last step of a batch that installs this module, so the owners removed
+are read from live state rather than trusted from the proposal. The
+module must already be the wallet's executor.
+
+
+```solidity
+function lockSelf() public;
+```
+
+### _lock
+
+Makes this module the sole owner at threshold 1, removing every
+other owner, whether or not it is already one of them. Refuses an
+EIP-7702 account (its EOA key would keep control) and a wallet already
+in that state.
+
+
+```solidity
+function _lock(address multisig) internal;
+```
+
+### _isDelegated
+
+EIP-7702 delegated EOAs carry 0xef0100 ‖ delegate as their code.
+
+
+```solidity
+function _isDelegated(address a) internal view returns (bool);
+```
+
+### _seen
+
+Whether txHashes[i] already appeared earlier in the list.
+
+
+```solidity
+function _seen(bytes32[] calldata txHashes, uint256 i) internal pure returns (bool);
+```
+
+### approveEcdsa
+
+Hybrid mode, for ECDSA signers that cannot sign — smart accounts:
+approve a digest on chain, then occupy a v = 0 slot in any bundle
+carrying it. Approvals are per wallet and per digest; digests already
+bind the nonce, epoch and action, so an approval never outlives them.
+
+
+```solidity
+function approveEcdsa(address multisig, bytes32 hash, bool ok) public;
 ```
 
 ### _walletBatch
@@ -427,9 +509,10 @@ function _authorize(address multisig, bytes32 hash, Sig[] calldata sigs, bytes c
 ### _verifyEcdsa
 
 `threshold` 65-byte signatures (r, s, v), strictly ascending by
-signer. v = 0 marks the transaction sender as a signer, with the
-address in the first word — so a smart account can take part by
-submitting. Hash-only wallets must pass empty `ecdsa`.
+signer. v = 0 names a signer by address in the first word; it counts if
+that signer is the transaction sender or has approved this digest with
+`approveEcdsa` — so any number of smart accounts can take part.
+Hash-only wallets must pass empty `ecdsa`.
 
 
 ```solidity
@@ -503,6 +586,12 @@ event WalletCancelled(address indexed multisig, bytes32 indexed txHash);
 event WalletLocked(address indexed multisig, uint256 ownersRemoved);
 ```
 
+### EcdsaApproved
+
+```solidity
+event EcdsaApproved(address indexed multisig, address indexed signer, bytes32 indexed hash, bool ok);
+```
+
 ## Errors
 ### InvalidSig
 
@@ -550,6 +639,12 @@ error StaleEpoch();
 
 ```solidity
 error AlreadyLocked();
+```
+
+### Delegated
+
+```solidity
+error Delegated();
 ```
 
 ## Structs

@@ -78,21 +78,41 @@ test('the safe default is always hybrid', () => {
   assert.throws(() => PQExec.safeDefaultUpgrade({ ...SCENARIO, owners: [SCENARIO.executor] }), /already an owner/);
 });
 
-test('upgrade batch: configure, install, lock down, cancel pending — in that order', () => {
+test('upgrade batch: configure, install, lockSelf, cancel pending — in that order', () => {
   const plan = PQExec.safeDefaultUpgrade(SCENARIO);
   assert.strictEqual(plan.to, SCENARIO.wallet);
   const w = new ethers.Interface(PQExec.WALLET_ABI);
-  const [targets, values, datas] = w.decodeFunctionData('batch', plan.data);
-  assert.strictEqual(targets.length, 4 + SCENARIO.owners.length + SCENARIO.pending.length);
-  assert.ok(values.every((v) => v === 0n));
   const pq = new ethers.Interface(PQExec.ABI);
-  assert.strictEqual(targets[0], ethers.getAddress(SCENARIO.executor));
+  const [targets, values, datas] = w.decodeFunctionData('batch', plan.data);
+  assert.strictEqual(targets.length, 3 + SCENARIO.pending.length);
+  assert.ok(values.every((v) => v === 0n));
+  const ex = ethers.getAddress(SCENARIO.executor);
+  const wa = ethers.getAddress(SCENARIO.wallet);
+  assert.deepStrictEqual(plain(targets), [ex, wa, ex, wa]);
   const cfg = pq.decodeFunctionData('configure', datas[0]);
   assert.strictEqual(Number(cfg[1]), 2);
   assert.strictEqual(Number(cfg[3]), 2, 'hybrid threshold defaults to the wallet threshold');
   assert.deepStrictEqual(plain(cfg[2].map((a) => a.toLowerCase())), SCENARIO.owners, 'hybrid signers default to the owners');
-  const names = datas.slice(1).map((d) => w.parseTransaction({ data: d }).name);
-  assert.deepStrictEqual(plain(names), ['setExecutor', 'addOwner', 'setThreshold', 'removeOwner', 'removeOwner', 'cancelQueued']);
+  assert.strictEqual(w.parseTransaction({ data: datas[1] }).name, 'setExecutor');
+  // The owners to remove are read on chain by lockSelf, not listed here.
+  assert.strictEqual(pq.parseTransaction({ data: datas[2] }).name, 'lockSelf');
+  assert.strictEqual(w.parseTransaction({ data: datas[3] }).name, 'cancelQueued');
+});
+
+test('post-quantum threshold is capped so a bundle fits one transaction', () => {
+  const keys = Array.from({ length: 13 }, (_, i) => ({ verifier: A(i + 1), publicKey: '0x' + (i + 1).toString(16).padStart(2, '0') }));
+  assert.throws(() => PQExec.configureData({ keys, threshold: 13 }), /at most 12/);
+  assert.doesNotThrow(() => PQExec.configureData({ keys, threshold: 12 }));
+});
+
+test('new-wallet salt is bound to the caller, random below', () => {
+  const caller = A(0xc0ffee);
+  const a = PQExec.walletSalt({ caller });
+  const b = PQExec.walletSalt({ caller });
+  assert.strictEqual(a >> 96n, BigInt(caller));
+  assert.notStrictEqual(a, b);
+  assert.strictEqual(PQExec.walletSalt({ salt: 7 }), 7);
+  assert.throws(() => PQExec.walletSalt({}), /caller/);
 });
 
 function buildPlans() {

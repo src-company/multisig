@@ -16,6 +16,7 @@ interface IMultisigOwners {
 
 interface IMultisigView {
     function delay() external view returns (uint32);
+    function threshold() external view returns (uint16);
     function queued(bytes32 txHash) external view returns (uint256);
     function getOwners() external view returns (address[] memory);
 }
@@ -75,6 +76,7 @@ contract PQExecutor {
     event Cancelled(address indexed multisig, bytes32 indexed hash);
     event WalletCancelled(address indexed multisig, bytes32 indexed txHash);
     event WalletLocked(address indexed multisig, uint256 ownersRemoved);
+    event EcdsaApproved(address indexed multisig, address indexed signer, bytes32 indexed hash, bool ok);
 
     error InvalidSig();
     error OneTimeUsed();
@@ -84,6 +86,7 @@ contract PQExecutor {
     error Expired(uint256 at);
     error StaleEpoch();
     error AlreadyLocked();
+    error Delegated();
 
     /// @dev One signer's key: the verifier for its scheme and its encoded
     /// public key. `id` = keccak256(abi.encode(verifier, publicKey)) keys the
@@ -121,9 +124,18 @@ contract PQExecutor {
     /// @dev Bounds per-key storage; the largest built-in public key is 96 bytes.
     uint256 constant MAX_PUBLIC_KEY = 256;
 
-    /// @dev Bounds the bundle. A threshold no transaction can carry would brick
-    /// a locked-down wallet; see the note on bundle size above.
+    /// @dev At most this many keys (and ECDSA signers) per wallet.
     uint256 constant MAX_KEYS = 32;
+
+    /// @dev At most this many post-quantum signatures per bundle. A threshold
+    /// no transaction can carry would brick a locked-down wallet: an
+    /// SLH-DSA-SHA2-128s signature costs ~1.1M gas with its calldata, and the
+    /// per-transaction gas cap is 2^24 (EIP-7825), so 12 leaves headroom for
+    /// the rest of the call — and keeps the bundle under the ~128 KB relay limit.
+    uint256 constant MAX_THRESHOLD = 12;
+
+    /// @dev The wallet's owner-list sentinel (src/Multisig.sol).
+    address constant SENTINEL = address(1);
 
     bytes32 constant EXECUTE_TYPEHASH = keccak256(
         "PQExecute(address multisig,address target,uint256 value,bytes data,uint32 nonce,uint32 epoch,uint48 deadline)"
@@ -139,6 +151,7 @@ contract PQExecutor {
     mapping(bytes32 keyId => mapping(uint256 word => uint256 bits)) internal _used;
     mapping(address multisig => address[]) internal _ecdsaSigners;
     mapping(address multisig => mapping(address signer => bool)) public isEcdsaSigner;
+    mapping(address multisig => mapping(address signer => mapping(bytes32 hash => bool))) public ecdsaApproved;
 
     constructor() payable {
         uint160 a = uint160(address(this));
@@ -164,16 +177,25 @@ contract PQExecutor {
 
     function _setKeys(KeyInput[] calldata keys, uint16 threshold) internal {
         uint256 len = keys.length;
-        require(threshold != 0 && threshold <= len && len <= MAX_KEYS, InvalidConfig());
+        require(threshold != 0 && threshold <= len && len <= MAX_KEYS && threshold <= MAX_THRESHOLD, InvalidConfig());
         delete _keys[msg.sender];
         Key[] storage dst = _keys[msg.sender];
         bytes32 prev;
+        // One public key may appear once, whatever verifier it names: the same
+        // key behind two copies of a verifier would otherwise let one
+        // signature fill two slots (and burn two separate bitmaps).
+        bytes32[] memory pkHashes = new bytes32[](len);
         for (uint256 i; i != len; ++i) {
             KeyInput calldata k = keys[i];
             require(k.verifier.code.length != 0 && k.publicKey.length <= MAX_PUBLIC_KEY, InvalidConfig());
             bytes32 id = keccak256(abi.encode(k.verifier, k.publicKey));
             require(id > prev, InvalidConfig());
             prev = id;
+            bytes32 ph = keccak256(k.publicKey);
+            for (uint256 j; j != i; ++j) {
+                require(pkHashes[j] != ph, InvalidConfig());
+            }
+            pkHashes[i] = ph;
             dst.push(Key(k.verifier, id, k.publicKey));
         }
         Config storage c = configs[msg.sender];
@@ -251,10 +273,12 @@ contract PQExecutor {
     function _dispatch(address multisig, address target, uint256 value, bytes calldata data, bytes32 hash) internal {
         uint256 delay = effectiveDelay(multisig);
         if (delay == 0) {
-            IMultisig(multisig).execute(target, value, data, "");
+            uint32 n;
             unchecked {
-                emit Executed(multisig, hash, configs[multisig].nonce - 1);
+                n = configs[multisig].nonce - 1; // read before the call: it may nest another execute
             }
+            IMultisig(multisig).execute(target, value, data, "");
+            emit Executed(multisig, hash, n);
         } else {
             uint256 eta = block.timestamp + delay;
             queued[multisig][hash] = eta;
@@ -321,7 +345,7 @@ contract PQExecutor {
         bytes[] memory datas = new bytes[](len);
         for (uint256 i; i != len; ++i) {
             bytes32 h = txHashes[i];
-            if (IMultisigView(multisig).queued(h) != 0) {
+            if (IMultisigView(multisig).queued(h) != 0 && !_seen(txHashes, i)) {
                 datas[cancelled++] = abi.encodeCall(IMultisig.cancelQueued, (h));
                 emit WalletCancelled(multisig, h);
             }
@@ -330,27 +354,81 @@ contract PQExecutor {
     }
 
     /// @dev Locks the wallet down IMMEDIATELY at threshold: this module becomes
-    /// its sole owner (threshold 1) and every current owner is removed, so the
+    /// its sole owner (threshold 1) and every other owner is removed, so the
     /// wallet's ECDSA path cannot act again. It moves no funds, and anything
     /// that does still waits out the wallet's timelock. Consumes the nonce.
     /// Already-queued wallet entries are not touched — clear them with
     /// `cancelWallet`.
     function lockWallet(address multisig, Sig[] calldata sigs, bytes calldata ecdsa) public {
-        require(!IMultisig(multisig).isOwner(address(this)), AlreadyLocked());
         uint32 n = _useNonce(multisig);
         _authorize(multisig, getLockHash(multisig, n, configs[multisig].epoch), sigs, ecdsa);
+        _lock(multisig);
+    }
+
+    /// @dev The same lockdown, called by the wallet on itself — e.g. as the
+    /// last step of a batch that installs this module, so the owners removed
+    /// are read from live state rather than trusted from the proposal. The
+    /// module must already be the wallet's executor.
+    function lockSelf() public {
+        _lock(msg.sender);
+    }
+
+    /// @dev Makes this module the sole owner at threshold 1, removing every
+    /// other owner, whether or not it is already one of them. Refuses an
+    /// EIP-7702 account (its EOA key would keep control) and a wallet already
+    /// in that state.
+    function _lock(address multisig) internal {
+        require(!_isDelegated(multisig), Delegated());
         address[] memory owners = IMultisigView(multisig).getOwners();
         uint256 len = owners.length;
+        bool isOwner = IMultisig(multisig).isOwner(address(this));
+        require(!(isOwner && len == 1 && IMultisigView(multisig).threshold() == 1), AlreadyLocked());
         bytes[] memory datas = new bytes[](len + 2);
-        datas[0] = abi.encodeCall(IMultisigOwners.addOwner, (address(this)));
-        datas[1] = abi.encodeCall(IMultisigOwners.setThreshold, (1));
-        // addOwner puts this module at the head, so each owner, removed in
-        // list order, follows it.
-        for (uint256 i; i != len; ++i) {
-            datas[2 + i] = abi.encodeCall(IMultisigOwners.removeOwner, (address(this), owners[i]));
+        uint256 k;
+        address prev = SENTINEL;
+        if (!isOwner) {
+            // addOwner puts this module at the head of the list.
+            datas[k++] = abi.encodeCall(IMultisigOwners.addOwner, (address(this)));
+            prev = address(this);
         }
-        _walletBatch(multisig, datas, len + 2);
-        emit WalletLocked(multisig, len);
+        datas[k++] = abi.encodeCall(IMultisigOwners.setThreshold, (1));
+        // Remove every other owner in list order; each one's predecessor is
+        // the last node kept before it (the sentinel or this module).
+        uint256 removed;
+        for (uint256 i; i != len; ++i) {
+            address o = owners[i];
+            if (o == address(this)) {
+                prev = o;
+            } else {
+                datas[k++] = abi.encodeCall(IMultisigOwners.removeOwner, (prev, o));
+                ++removed;
+            }
+        }
+        _walletBatch(multisig, datas, k);
+        emit WalletLocked(multisig, removed);
+    }
+
+    /// @dev EIP-7702 delegated EOAs carry 0xef0100 ‖ delegate as their code.
+    function _isDelegated(address a) internal view returns (bool) {
+        bytes memory code = a.code;
+        return code.length == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x00;
+    }
+
+    /// @dev Whether txHashes[i] already appeared earlier in the list.
+    function _seen(bytes32[] calldata txHashes, uint256 i) internal pure returns (bool) {
+        for (uint256 j; j != i; ++j) {
+            if (txHashes[j] == txHashes[i]) return true;
+        }
+        return false;
+    }
+
+    /// @dev Hybrid mode, for ECDSA signers that cannot sign — smart accounts:
+    /// approve a digest on chain, then occupy a v = 0 slot in any bundle
+    /// carrying it. Approvals are per wallet and per digest; digests already
+    /// bind the nonce, epoch and action, so an approval never outlives them.
+    function approveEcdsa(address multisig, bytes32 hash, bool ok) public {
+        ecdsaApproved[multisig][msg.sender][hash] = ok;
+        emit EcdsaApproved(multisig, msg.sender, hash, ok);
     }
 
     /// @dev Runs the first `count` calls of `datas` on the wallet itself, in
@@ -466,9 +544,10 @@ contract PQExecutor {
     }
 
     /// @dev `threshold` 65-byte signatures (r, s, v), strictly ascending by
-    /// signer. v = 0 marks the transaction sender as a signer, with the
-    /// address in the first word — so a smart account can take part by
-    /// submitting. Hash-only wallets must pass empty `ecdsa`.
+    /// signer. v = 0 names a signer by address in the first word; it counts if
+    /// that signer is the transaction sender or has approved this digest with
+    /// `approveEcdsa` — so any number of smart accounts can take part.
+    /// Hash-only wallets must pass empty `ecdsa`.
     function _verifyEcdsa(address multisig, bytes32 hash, uint256 threshold, bytes calldata ecdsa) internal view {
         require(ecdsa.length == threshold * 65, InvalidSig());
         address prev;
@@ -478,7 +557,7 @@ contract PQExecutor {
             address signer;
             if (v == 0) {
                 signer = address(uint160(uint256(bytes32(ecdsa[o:o + 32]))));
-                require(msg.sender == signer, InvalidSig());
+                require(msg.sender == signer || ecdsaApproved[multisig][signer][hash], InvalidSig());
             } else {
                 signer = ecrecover(hash, v, bytes32(ecdsa[o:o + 32]), bytes32(ecdsa[o + 32:o + 64]));
             }

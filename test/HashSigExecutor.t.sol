@@ -41,8 +41,13 @@ library HashSigSigner {
         return x;
     }
 
+    /// @dev Per-key master: keccak256(secret ‖ seed ‖ height), as dapp/hashsig.js.
+    function master(Signer memory k) internal pure returns (bytes32) {
+        return h3(k.secret, k.seed, bytes32(uint256(k.height)));
+    }
+
     function secretKey(Signer memory k, uint256 leaf, uint256 i) internal pure returns (bytes32) {
-        return h3(k.secret, bytes32((uint256(1) << 248) | leaf), bytes32(i));
+        return h3(master(k), bytes32((uint256(1) << 248) | leaf), bytes32(i));
     }
 
     function digits(bytes32 md) internal pure returns (uint256[67] memory d) {
@@ -99,7 +104,7 @@ library HashSigSigner {
         bytes32 root = t[k.height][0];
         s.key = keyIndex;
         s.leaf = leaf;
-        s.r = h3(k.secret, bytes32((uint256(2) << 248) | leaf), digest); // deterministic randomiser
+        s.r = h3(master(k), bytes32((uint256(2) << 248) | leaf), digest); // deterministic randomiser
         uint256[67] memory d = digits(keccak256(abi.encode(s.r, k.seed, root, leaf, digest)));
         for (uint256 i; i < 67; ++i) {
             s.chain[i] = walk(k.seed, leaf, i, 0, d[i], secretKey(k, leaf, i));

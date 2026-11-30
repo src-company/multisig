@@ -40,7 +40,14 @@ The attack: someone holding the ECDSA owner keys queues wallet entries for free.
 - **Batch cancels.** `cancelWallet(multisig, bytes32[] txHashes, …)` cancels any number of entries with one bundle, and skips entries already gone so one late entry cannot sink the rest. `cancel` (the module's own queue) works the same way. (`test_cancelWallet_batch`, `test_cancel_batchSkipsGoneEntries`)
 - **Immediate lockdown.** `lockWallet(multisig, sigs, ecdsa)` makes the module the wallet's sole owner, at threshold 1, at once and without waiting for the timelock. That stops new entries at the source. It moves no funds, and anything that does still waits the wallet's delay. (`test_lockWallet_immediate`, `test_lockWallet_refusals`, `test_hybrid_withLockWallet`)
 
-The NatSpec now says plainly that the post-quantum guarantee is complete only once the wallet is locked down. The safe-default plans (`dapp/pqexecutor.js`) lock down in the same transaction that installs the module, so the exposure window the auditor describes never opens. For stateless SLH-DSA keys there are no leaves to exhaust, so the attack reduces to a gas race, which batching resolves.
+The NatSpec now says plainly that the post-quantum guarantee is complete only once the wallet is locked down.
+
+The safe-default plans (`dapp/pqexecutor.js`) lock down in the same transaction that installs the module, which narrows the exposure window but does not close it:
+
+- the upgrade batch itself waits out the wallet's delay;
+- wallet entries queued after the batch's `pending` list was read survive until a `cancelWallet`.
+
+For stateless SLH-DSA keys there are no leaves to exhaust, so the attack reduces to a gas race, which batching resolves.
 
 ### M-1: the module delay can subordinate the signers (fixed)
 

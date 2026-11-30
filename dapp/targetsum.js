@@ -19,8 +19,10 @@
 // signer in test/TargetSum.t.sol derives the same way, which is what lets
 // test/fixtures/targetsum-vector.json be checked from both sides):
 //
-//   sk(leaf, i) = keccak256(secret ‖ (0x21 << 248 | leaf) ‖ i)
-//   r           = keccak256(abi.encode(secret, 0x22 << 248 | leaf, digest, counter))
+//   m           = keccak256(secret ‖ seed ‖ height)   (per-key master)
+//   sk(leaf, i) = keccak256(m ‖ (0x21 << 248 | leaf) ‖ i)
+//   r           = keccak256(abi.encode(m, 0x22 << 248 | leaf, digest, counter))
+// Binding the seed and height keeps a reused secret from sharing one-time keys.
 //
 // for counter = 0, 1, 2, … until the digits sum to 480 (1 in 92.66 do, so ~93
 // tries); past GRIND_CAP tries signing fails loudly.
@@ -91,6 +93,17 @@
       STEP.set(keccak256(STEP), 64);
     }
     return STEP.slice(64, 96);
+  }
+
+  function deriveMaster(secret, seed, height) {
+    const b = new Uint8Array(96);
+    b.set(secret, 0);
+    b.set(seed, 32);
+    b[92] = (height >>> 24) & 0xff;
+    b[93] = (height >>> 16) & 0xff;
+    b[94] = (height >>> 8) & 0xff;
+    b[95] = height & 0xff;
+    return keccak256(b);
   }
 
   function secretKey(secret, leaf, i) {
@@ -212,9 +225,10 @@
     const secret = opts.secret ? fromHex(opts.secret, 32) : randomBytes32();
     const seed = opts.seed ? fromHex(opts.seed, 32) : randomBytes32();
     const n = 2 ** height;
+    const master = deriveMaster(secret, seed, height);
     let level = new Array(n);
     for (let j = 0; j < n; j++) {
-      level[j] = leafPublicKey(secret, seed, j);
+      level[j] = leafPublicKey(master, seed, j);
       if (opts.onProgress) opts.onProgress(j + 1, n);
     }
     const tree = [level.map(toHex)];
@@ -295,8 +309,8 @@
   }
 
   function signLeaf(key, leaf, digestHex) {
-    const secret = fromHex(key.secret, 32);
     const seed = fromHex(key.seed, 32);
+    const secret = deriveMaster(fromHex(key.secret, 32), seed, key.height);
     const rootHash = fromHex(key.root, 32);
     const digest = fromHex(digestHex, 32);
     const { r, md, counter } = grind(secret, seed, rootHash, leaf, digest);
@@ -370,6 +384,7 @@
   async function syncWithChain(key, isLeafUsed, window) {
     checkKey(key);
     window = window === undefined ? 64 : window;
+    if (!Number.isInteger(window) || window < 1) throw new Error('TargetSum: window must be a positive integer');
     const end = Math.min(2 ** key.height, key.next + window);
     let next = key.next;
     for (let leaf = key.next; leaf < end; leaf++) {
@@ -380,6 +395,9 @@
 
   /** Burns `n` leaves locally without signing — the safety margin after a restore. */
   function skip(key, n) {
+    checkKey(key);
+    // Only ever forward: a negative margin would rewind the counter onto spent leaves.
+    if (!Number.isInteger(n) || n < 0) throw new Error('TargetSum: skip needs a non-negative integer');
     return Object.assign({}, key, { next: Math.min(2 ** key.height, key.next + n) });
   }
 

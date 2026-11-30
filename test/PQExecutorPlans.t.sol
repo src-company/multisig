@@ -23,30 +23,25 @@ contract PQExecutorPlansTest is Test {
     function _upgradeData(
         address wallet,
         address executor,
-        address[] memory owners,
         PQExecutor.KeyInput[] memory sortedKeys,
         uint16 threshold,
         address[] memory ecdsaSorted,
         uint16 ecdsaThreshold,
         bytes32[] memory pending
     ) internal pure returns (bytes memory) {
-        uint256 n = 4 + owners.length + pending.length;
+        uint256 n = 3 + pending.length;
         address[] memory targets = new address[](n);
         uint256[] memory values = new uint256[](n);
         bytes[] memory datas = new bytes[](n);
         targets[0] = executor;
         datas[0] = abi.encodeCall(PQExecutor.configure, (sortedKeys, threshold, ecdsaSorted, ecdsaThreshold));
-        for (uint256 i = 1; i < n; ++i) {
-            targets[i] = wallet;
-        }
+        targets[1] = wallet;
         datas[1] = abi.encodeCall(Multisig.setExecutor, (executor));
-        datas[2] = abi.encodeCall(Multisig.addOwner, (executor));
-        datas[3] = abi.encodeCall(Multisig.setThreshold, (1));
-        for (uint256 i; i < owners.length; ++i) {
-            datas[4 + i] = abi.encodeCall(Multisig.removeOwner, (executor, owners[i]));
-        }
+        targets[2] = executor;
+        datas[2] = abi.encodeCall(PQExecutor.lockSelf, ());
         for (uint256 i; i < pending.length; ++i) {
-            datas[4 + owners.length + i] = abi.encodeCall(Multisig.cancelQueued, (pending[i]));
+            targets[3 + i] = wallet;
+            datas[3 + i] = abi.encodeCall(Multisig.cancelQueued, (pending[i]));
         }
         return abi.encodeCall(Multisig.batch, (targets, values, datas));
     }
@@ -89,7 +84,6 @@ contract PQExecutorPlansTest is Test {
         bytes memory upgrade = _upgradeData(
             vm.parseJsonAddress(json, ".scenario.wallet"),
             vm.parseJsonAddress(json, ".scenario.executor"),
-            vm.parseJsonAddressArray(json, ".scenario.owners"),
             _fixtureKeys(),
             2,
             _fixtureEcdsa(),
@@ -262,7 +256,7 @@ contract PQExecutorPlansTest is Test {
         bytes32[] memory pending = new bytes32[](1);
         pending[0] = w.getTransactionHash(address(sink), 5 ether, "", nd);
 
-        bytes memory plan = _upgradeData(address(w), address(pq), w.getOwners(), _keys(), 2, _owners(), 2, pending);
+        bytes memory plan = _upgradeData(address(w), address(pq), _keys(), 2, _owners(), 2, pending);
         uint32 nu = w.nonce();
         w.execute(address(w), 0, plan, _ownerSigs(w.getTransactionHash(address(w), 0, plan, nu)));
         vm.warp(block.timestamp + 1 days);
@@ -271,6 +265,28 @@ contract PQExecutorPlansTest is Test {
         vm.expectRevert(abi.encodeWithSelector(Multisig.NotReady.selector, 0));
         w.executeQueued(address(sink), 5 ether, "", nd);
         _assertSafePosture(w, 0);
+    }
+
+    /// @dev Review F-2: the plan no longer lists owners to remove, so a
+    /// proposal cannot leave one behind — a 3-owner wallet whose proposer
+    /// hoped to stay ends with the module as sole owner.
+    function test_plans_upgradeRemovesEveryLiveOwner() public {
+        address[] memory three = new address[](3);
+        three[0] = vm.addr(pk1);
+        three[1] = vm.addr(pk2);
+        three[2] = vm.addr(0xC3);
+        for (uint256 i; i < 3; ++i) {
+            for (uint256 j = i + 1; j < 3; ++j) {
+                if (three[i] > three[j]) (three[i], three[j]) = (three[j], three[i]);
+            }
+        }
+        Multisig w = Multisig(payable(factory.create(three, 0, 2, address(0), 9)));
+        bytes memory plan = _upgradeData(address(w), address(pq), _keys(), 2, _owners(), 2, new bytes32[](0));
+        w.execute(address(w), 0, plan, _ownerSigs(w.getTransactionHash(address(w), 0, plan, w.nonce())));
+        address[] memory o = w.getOwners();
+        assertEq(o.length, 1);
+        assertEq(o[0], address(pq));
+        assertEq(w.threshold(), 1);
     }
 
     /// @dev A wallet born in the safe posture.

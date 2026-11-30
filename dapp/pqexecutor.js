@@ -38,6 +38,9 @@
     'function cancel(address multisig, bytes32[] hashes, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
     'function cancelWallet(address multisig, bytes32[] txHashes, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
     'function lockWallet(address multisig, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function lockSelf()',
+    'function approveEcdsa(address multisig, bytes32 hash, bool ok)',
+    'function ecdsaApproved(address multisig, address signer, bytes32 hash) view returns (bool)',
     'function effectiveDelay(address multisig) view returns (uint256)',
     'function GRACE() view returns (uint256)',
     'function configs(address multisig) view returns (uint16 threshold, uint32 nonce, uint32 epoch, uint16 ecdsaThreshold)',
@@ -79,6 +82,10 @@
   ];
 
   const MAX_KEYS = 32;
+  // Post-quantum signatures per bundle (PQExecutor.MAX_THRESHOLD): an SLH-DSA
+  // signature costs ~1.1M gas with calldata, and a transaction may use at
+  // most 2^24 gas (EIP-7825).
+  const MAX_THRESHOLD = 12;
 
   function ethers() {
     if (!root.ethers) throw new Error('PQExec: ethers not loaded');
@@ -126,6 +133,7 @@
     const keys = sortKeys(p.keys);
     const threshold = p.threshold;
     if (!Number.isInteger(threshold) || threshold < 1 || threshold > keys.length) throw new Error('PQExec: bad threshold');
+    if (threshold > MAX_THRESHOLD) throw new Error('PQExec: at most ' + MAX_THRESHOLD + ' post-quantum signatures per bundle');
     const signers = p.ecdsaSigners ? sortAddresses(p.ecdsaSigners) : [];
     const et = p.ecdsaThreshold || 0;
     if (et > signers.length || (et === 0 && signers.length) || signers.length > MAX_KEYS) throw new Error('PQExec: bad ECDSA threshold');
@@ -213,9 +221,26 @@
    * mode, `ecdsaThreshold` ECDSA signatures from `ecdsaSigners`.
    *
    * p: { factory, executor, keys, threshold, ecdsaSigners, ecdsaThreshold,
-   *      walletDelay, salt } — walletDelay is the only timelock.
+   *      walletDelay, caller | salt } — walletDelay is the only timelock;
+   *      the salt is bound to `caller` unless given.
    * Returns { to, data, keys } — keys in contract order (signature indexes).
    */
+  /**
+   * The factory salt. An open salt (top 160 bits zero) makes the wallet
+   * address depend on the salt alone, so anyone could take it — on this chain
+   * or another — with their own owners. Bind it to the caller instead:
+   * caller << 96 | 96 random bits. An explicit p.salt is used as given.
+   */
+  function walletSalt(p) {
+    if (p.salt !== undefined) return p.salt;
+    if (!p.caller) throw new Error('PQExec: pass the caller (to bind the salt) or an explicit salt');
+    const r = new Uint8Array(12);
+    root.crypto.getRandomValues(r);
+    let tail = 0n;
+    for (const b of r) tail = (tail << 8n) | BigInt(b);
+    return (BigInt(p.caller) << 96n) | tail;
+  }
+
   function safeDefaultNewWallet(p) {
     if (!p.ecdsaSigners || !p.ecdsaSigners.length) throw new Error('PQExec: the safe default is hybrid; pass ecdsaSigners');
     const cfg = configureData({
@@ -226,7 +251,7 @@
       to: p.factory,
       keys: cfg.keys,
       data: iface.encodeFunctionData('createWithCalls', [
-        [p.executor], p.walletDelay || 0, 1, p.executor, p.salt || 0, [p.executor], [0], [cfg.data],
+        [p.executor], p.walletDelay || 0, 1, p.executor, walletSalt(p), [p.executor], [0], [cfg.data],
       ]),
     };
   }
@@ -235,10 +260,15 @@
    * Moves an existing wallet to the safe default in one batch, to be proposed
    * through the wallet's normal flow (its current owners sign it; it waits out
    * the wallet's timelock like anything else). In order:
-   *   configure the executor for this wallet, install it as executor, add it
-   *   as owner, set threshold 1, remove every current owner, and cancel each
+   *   configure the executor for this wallet, install it as executor, have it
+   *   lock the wallet (lockSelf: sole owner, threshold 1, every other owner
+   *   removed — read on chain, not from this proposal), and cancel each
    *   pending entry in the wallet's own queue (executeQueued does not re-check
    *   signatures, so a transaction queued before lockdown would still run).
+   *   Entries queued after `pending` was read survive until cancelWallet.
+   *
+   * Smart-account owners in the hybrid set sign by approving the digest on
+   * chain (approveEcdsa) and taking a v = 0 slot.
    *
    * Hybrid defaults to the wallet's current owners and threshold, so the same
    * people keep signing with their existing wallets alongside their new keys.
@@ -249,22 +279,22 @@
    */
   function safeDefaultUpgrade(p) {
     const owners = p.owners || [];
-    if (!owners.length) throw new Error('PQExec: pass the wallet\'s current owners, in getOwners() order');
+    if (!owners.length) throw new Error('PQExec: pass the wallet\'s current owners (wallet.getOwners())');
     if (owners.some((o) => BigInt(o) === BigInt(p.executor))) throw new Error('PQExec: the executor is already an owner');
     const ecdsaSigners = p.ecdsaSigners || owners;
     const ecdsaThreshold = p.ecdsaThreshold || p.walletThreshold;
     if (!ecdsaThreshold) throw new Error('PQExec: the safe default is hybrid; pass walletThreshold or ecdsaThreshold');
     const cfg = configureData({ keys: p.keys, threshold: p.threshold, ecdsaSigners, ecdsaThreshold });
     const w = new (ethers().Interface)(WALLET_ABI);
+    const x = new (ethers().Interface)(ABI);
     const targets = [], datas = [];
     const call = (to, data) => { targets.push(to); datas.push(data); };
     call(p.executor, cfg.data);
     call(p.wallet, w.encodeFunctionData('setExecutor', [p.executor]));
-    call(p.wallet, w.encodeFunctionData('addOwner', [p.executor]));
-    call(p.wallet, w.encodeFunctionData('setThreshold', [1]));
-    // addOwner puts the executor at the head: SENTINEL -> executor -> owners[0] -> ...
-    // so each current owner, removed in list order, follows the executor.
-    for (const o of owners) call(p.wallet, w.encodeFunctionData('removeOwner', [p.executor, o]));
+    // The executor locks the wallet from LIVE state (it reads getOwners()
+    // itself), so an owner list left short in this proposal cannot leave
+    // anyone behind with sole ECDSA control.
+    call(p.executor, x.encodeFunctionData('lockSelf', []));
     for (const h of p.pending || []) call(p.wallet, w.encodeFunctionData('cancelQueued', [h]));
     return {
       to: p.wallet,
@@ -275,7 +305,7 @@
   }
 
   root.PQExec = {
-    ABI, WALLET_ABI, FACTORY_ABI, MAX_KEYS,
+    ABI, WALLET_ABI, FACTORY_ABI, MAX_KEYS, MAX_THRESHOLD,
     keyId, sortKeys, bundle, configureData,
     executeTypedData, cancelTypedData, cancelWalletTypedData, lockTypedData,
     executeDigest: (p) => hashTyped(executeTypedData(p)),
@@ -283,6 +313,6 @@
     cancelDigest: (p) => hashTyped(cancelTypedData(p)),
     cancelWalletDigest: (p) => hashTyped(cancelWalletTypedData(p)),
     packEcdsa: (entries) => root.HashSig.packEcdsa(entries),
-    safeDefaultNewWallet, safeDefaultUpgrade,
+    safeDefaultNewWallet, safeDefaultUpgrade, walletSalt,
   };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

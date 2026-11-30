@@ -10,6 +10,13 @@
 function delay() external view returns (uint32);
 ```
 
+### threshold
+
+
+```solidity
+function threshold() external view returns (uint16);
+```
+
 ### queued
 
 

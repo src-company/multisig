@@ -46,8 +46,13 @@ library TargetSumSigner {
         return x;
     }
 
+    /// @dev Per-key master: keccak256(secret ‖ seed ‖ height), as dapp/targetsum.js.
+    function master(Signer memory k) internal pure returns (bytes32) {
+        return h3(k.secret, k.seed, bytes32(uint256(k.height)));
+    }
+
     function secretKey(Signer memory k, uint256 leaf, uint256 i) internal pure returns (bytes32) {
-        return h3(k.secret, bytes32((uint256(0x21) << 248) | leaf), bytes32(i));
+        return h3(master(k), bytes32((uint256(0x21) << 248) | leaf), bytes32(i));
     }
 
     function randomiser(bytes32 secret, uint256 leaf, bytes32 digest, uint256 counter)
@@ -156,7 +161,7 @@ library TargetSumSigner {
     {
         s.leaf = leaf;
         bytes32 md;
-        (s.r, md, s.counter) = grind(k.secret, k.seed, root, leaf, digest);
+        (s.r, md, s.counter) = grind(master(k), k.seed, root, leaf, digest);
         uint256[64] memory d = digits(md);
         for (uint256 i; i < 64; ++i) {
             s.chain[i] = walk(k.seed, leaf, i, 0, d[i], secretKey(k, leaf, i));
@@ -526,7 +531,7 @@ contract TargetSumTest is Test {
         bytes32 root = t[3][0];
         uint256 found;
         for (uint256 c; found < 3; ++c) {
-            bytes32 r = TargetSumSigner.randomiser(k3.secret, LEAF, DIGEST, c);
+            bytes32 r = TargetSumSigner.randomiser(TargetSumSigner.master(k3), LEAF, DIGEST, c);
             bytes32 md = TargetSumSigner.messageHash(r, k3.seed, root, LEAF, DIGEST);
             if (TargetSumSigner.digitSum(md) == 480) continue;
             ++found;

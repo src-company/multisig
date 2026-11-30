@@ -42,6 +42,7 @@ contract DeployPQ is Script {
     error SaltNotSenderBound(bytes32 salt);
     error GuardMarkedAddress(address predicted);
     error AddressMismatch(address predicted, address deployed);
+    error StaleDeployment(address at);
 
     struct Deployment {
         address executor;
@@ -57,17 +58,27 @@ contract DeployPQ is Script {
         bytes32 executorSalt = vm.envOr("SALT_EXECUTOR", labelSalt(deployer, "PQExecutor v1"));
 
         vm.startBroadcast(deployer);
-        d.executor = _deploy(deployer, executorSalt, type(PQExecutor).creationCode, true);
-        d.wots =
-            _deploy(deployer, labelSalt(deployer, "WotsXmssVerifier v1"), type(WotsXmssVerifier).creationCode, false);
+        d.executor = _deploy(deployer, executorSalt, type(PQExecutor).creationCode, type(PQExecutor).runtimeCode, true);
+        d.wots = _deploy(
+            deployer,
+            labelSalt(deployer, "WotsXmssVerifier v1"),
+            type(WotsXmssVerifier).creationCode,
+            type(WotsXmssVerifier).runtimeCode,
+            false
+        );
         d.slhDsa = _deploy(
             deployer,
             labelSalt(deployer, "SlhDsaSha2_128sVerifier v1"),
             type(SlhDsaSha2_128sVerifier).creationCode,
+            type(SlhDsaSha2_128sVerifier).runtimeCode,
             false
         );
         d.targetSum = _deploy(
-            deployer, labelSalt(deployer, "TargetSumXmssVerifier v1"), type(TargetSumXmssVerifier).creationCode, false
+            deployer,
+            labelSalt(deployer, "TargetSumXmssVerifier v1"),
+            type(TargetSumXmssVerifier).creationCode,
+            type(TargetSumXmssVerifier).runtimeCode,
+            false
         );
         vm.stopBroadcast();
 
@@ -79,13 +90,18 @@ contract DeployPQ is Script {
         console.log("TargetSumVerifier  ", d.targetSum);
     }
 
-    function _deploy(address deployer, bytes32 salt, bytes memory initCode, bool isExecutor)
+    function _deploy(address deployer, bytes32 salt, bytes memory initCode, bytes memory runtimeCode, bool isExecutor)
         internal
         returns (address a)
     {
         a = predict(deployer, salt);
         if (isExecutor) checkAddress(a);
-        if (a.code.length != 0) return a; // already deployed: idempotent
+        if (a.code.length != 0) {
+            // CREATE3 addresses don't commit to bytecode, so an older build may
+            // already sit here: accept it only if it is exactly this one.
+            require(keccak256(a.code) == keccak256(runtimeCode), StaleDeployment(a));
+            return a;
+        }
         address deployed = CREATEX.deployCreate3(salt, initCode);
         require(deployed == a, AddressMismatch(a, deployed));
     }

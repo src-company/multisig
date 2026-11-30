@@ -687,6 +687,140 @@ contract PQExecutorTest is Test {
         assertEq(address(sink).balance, 1);
     }
 
+    // ───────── Internal review round 2 ─────────
+
+    /// @dev F-1: hybrid signers that are smart accounts approve the digest on
+    /// chain and take v = 0 slots — any number of them, not just the sender.
+    function test_review_twoSmartAccountEcdsaSigners() public {
+        address sa1 = address(new PQSink());
+        address sa2 = address(new PQSink());
+        address[] memory set = new address[](2);
+        (set[0], set[1]) = sa1 < sa2 ? (sa1, sa2) : (sa2, sa1);
+        address[] memory targets = new address[](1);
+        uint256[] memory values = new uint256[](1);
+        bytes[] memory datas = new bytes[](1);
+        targets[0] = address(pq);
+        datas[0] = abi.encodeCall(PQExecutor.configure, (_inputs(), 2, set, uint16(2)));
+        Multisig w = Multisig(
+            payable(factory.createWithCalls(_owners(), 0, 2, address(pq), nextSalt++, targets, values, datas))
+        );
+        vm.deal(address(w), 1 ether);
+
+        bytes32 d = _digest(w, address(sink), 1, "");
+        PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
+        bytes memory e = abi.encodePacked(
+            bytes32(uint256(uint160(set[0]))),
+            bytes32(0),
+            uint8(0),
+            bytes32(uint256(uint160(set[1]))),
+            bytes32(0),
+            uint8(0)
+        );
+        vm.expectRevert(PQExecutor.InvalidSig.selector); // not yet approved
+        pq.execute(address(w), address(sink), 1, "", FOREVER, s, e);
+        vm.prank(set[0]);
+        pq.approveEcdsa(address(w), d, true);
+        vm.prank(set[1]);
+        pq.approveEcdsa(address(w), d, true);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, s, e);
+        assertEq(address(sink).balance, 1);
+    }
+
+    /// @dev An approval is for one wallet and one digest only.
+    function test_review_ecdsaApprovalIsScoped() public {
+        address sa = address(new PQSink());
+        address[] memory set = new address[](1);
+        set[0] = sa;
+        address[] memory targets = new address[](1);
+        uint256[] memory values = new uint256[](1);
+        bytes[] memory datas = new bytes[](1);
+        targets[0] = address(pq);
+        datas[0] = abi.encodeCall(PQExecutor.configure, (_inputs(), 2, set, uint16(1)));
+        Multisig w = Multisig(
+            payable(factory.createWithCalls(_owners(), 0, 2, address(pq), nextSalt++, targets, values, datas))
+        );
+        vm.deal(address(w), 1 ether);
+        bytes32 d = _digest(w, address(sink), 1, "");
+        vm.prank(sa);
+        pq.approveEcdsa(address(w), keccak256("another digest"), true);
+        PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
+        bytes memory e = abi.encodePacked(bytes32(uint256(uint160(sa))), bytes32(0), uint8(0));
+        vm.expectRevert(PQExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, s, e);
+    }
+
+    /// @dev F-3: lockWallet still works when the module is already a co-owner.
+    function test_review_lockWalletWithModuleAsCoOwner() public {
+        Multisig w = _deploy();
+        vm.prank(address(w));
+        w.addOwner(address(pq)); // as a queued owner action would
+        pq.lockWallet(address(w), _two(pq.getLockHash(address(w), 0, _epoch(w)), 0, 0, 1, 0), "");
+        address[] memory o = w.getOwners();
+        assertEq(o.length, 1);
+        assertEq(o[0], address(pq));
+        assertEq(w.threshold(), 1);
+        PQExecutor.Sig[] memory again = _two(pq.getLockHash(address(w), 1, _epoch(w)), 0, 1, 1, 1);
+        vm.expectRevert(PQExecutor.AlreadyLocked.selector);
+        pq.lockWallet(address(w), again, "");
+    }
+
+    /// @dev EIP-7702 accounts cannot be locked down: the EOA key stays in control.
+    function test_review_lockRefusesDelegatedAccount() public {
+        address eoa = address(0x7702);
+        vm.etch(eoa, abi.encodePacked(hex"ef0100", address(0xBEEF)));
+        vm.prank(eoa);
+        vm.expectRevert(PQExecutor.Delegated.selector);
+        pq.lockSelf();
+    }
+
+    /// @dev F-4: no threshold a single transaction cannot carry.
+    function test_review_thresholdCapped() public {
+        PQExecutor.KeyInput[] memory k = new PQExecutor.KeyInput[](13);
+        for (uint256 i; i < 13; ++i) {
+            k[i] = PQExecutor.KeyInput(address(stateless), abi.encodePacked(i));
+        }
+        for (uint256 i; i < 13; ++i) {
+            for (uint256 j = i + 1; j < 13; ++j) {
+                if (
+                    keccak256(abi.encode(k[i].verifier, k[i].publicKey))
+                        > keccak256(abi.encode(k[j].verifier, k[j].publicKey))
+                ) {
+                    (k[i], k[j]) = (k[j], k[i]);
+                }
+            }
+        }
+        vm.expectRevert(PQExecutor.InvalidConfig.selector);
+        pq.configure(k, 13, new address[](0), 0);
+        pq.configure(k, 12, new address[](0), 0);
+    }
+
+    /// @dev Duplicates in a wallet-cancel list count once.
+    function test_review_cancelWalletDuplicatesCountOnce() public {
+        Multisig w = _deployWith(_inputs(), 2, 1 days);
+        (bytes32[] memory hashes,) = _ownerQueue(w, 1);
+        bytes32[] memory list = new bytes32[](3);
+        (list[0], list[1], list[2]) = (hashes[0], hashes[0], hashes[0]);
+        uint256 n = pq.cancelWallet(
+            address(w), list, _two(pq.getCancelWalletHash(address(w), list, _epoch(w)), 0, 0, 1, 0), ""
+        );
+        assertEq(n, 1);
+        assertEq(w.queued(hashes[0]), 0);
+    }
+
+    /// @dev Verifier review L-1: one public key behind two verifier copies is
+    /// refused, so one signature cannot fill two slots.
+    function test_review_samePublicKeyTwiceRefused() public {
+        WotsXmssVerifier twin = new WotsXmssVerifier();
+        PQExecutor.KeyInput[] memory k = new PQExecutor.KeyInput[](2);
+        PQExecutor.KeyInput memory a = inputs[0];
+        PQExecutor.KeyInput memory b = PQExecutor.KeyInput(address(twin), inputs[0].publicKey);
+        (k[0], k[1]) = keccak256(abi.encode(a.verifier, a.publicKey)) < keccak256(abi.encode(b.verifier, b.publicKey))
+            ? (a, b)
+            : (b, a);
+        vm.expectRevert(PQExecutor.InvalidConfig.selector);
+        pq.configure(k, 2, new address[](0), 0);
+    }
+
     /// @dev Digests are the module's own and each action's typehash differs.
     function test_digestsAreDistinct() public {
         Multisig w = _deploy();

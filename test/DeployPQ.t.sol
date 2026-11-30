@@ -73,6 +73,14 @@ contract DeployPQTest is Test {
         assertEq(s[20], bytes1(0));
     }
 
+    /// @dev A different build already at the address is refused, not accepted.
+    function test_deploy_refusesStaleCodeAtAddress() public {
+        address predicted = script.predict(DEPLOYER, MINED);
+        vm.etch(predicted, hex"00");
+        vm.expectRevert(abi.encodeWithSelector(DeployPQ.StaleDeployment.selector, predicted));
+        script.run();
+    }
+
     function test_deploy_refusesMainnet() public {
         vm.chainId(1);
         vm.expectRevert(abi.encodeWithSelector(DeployPQ.ChainNotAllowed.selector, 1));

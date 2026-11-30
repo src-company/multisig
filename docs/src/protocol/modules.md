@@ -176,6 +176,8 @@ executeQueued(address multisig, address target, uint256 value, bytes data, uint3
 cancel(address multisig, bytes32[] hashes, Sig[] sigs, bytes ecdsa)          // module queue, many per bundle
 cancelWallet(address multisig, bytes32[] txHashes, Sig[] sigs, bytes ecdsa)  // wallet queue, many per bundle
 lockWallet(address multisig, Sig[] sigs, bytes ecdsa)                        // immediate lockdown
+lockSelf()                                                                   // the same, called by the wallet
+approveEcdsa(address multisig, bytes32 hash, bool ok)                        // hybrid signers that are contracts
 ```
 
 ### Schemes
@@ -203,6 +205,15 @@ signature to its one-time index (`src/mods/interfaces/IPQVerifier.sol`).
 Stateful indexes are burned per key, per chain. The executor itself never burns
 anything for a stateless key.
 
+`configure` limits a wallet to:
+- **at most 12 post-quantum signatures per bundle.** An SLH-DSA signature costs
+  about 1.1M gas with its calldata, and a transaction may use at most 2^24 gas
+  (EIP-7825). A larger threshold could never be carried, and would brick a
+  locked-down wallet.
+- **at most 32 keys.**
+- **each public key once, whatever verifier it names.** The same key behind
+  two copies of a verifier would otherwise let one signature fill two slots.
+
 ### How it fits the wallet
 
 - **One timelock.** `execute` queues for the wallet's own `delay()`, read at
@@ -217,13 +228,22 @@ anything for a stateless key.
   entries already gone. Both always verify and burn, so a late cancel never
   leaves published signatures on unburned leaves.
 - **Lockdown.** `lockWallet` makes the module the wallet's sole owner
-  immediately, at threshold. Until then, the wallet's ECDSA owners keep full
-  authority after the wallet delay. Lockdown moves no funds: anything that
-  does still waits out the timelock. Clear what the owners queued before it
-  with `cancelWallet`.
+  immediately, at threshold.
+  - It reads the live owner list and removes every other owner, including when
+    the module is already a co-owner.
+  - The wallet can do the same to itself with `lockSelf`.
+  - It refuses EIP-7702 accounts, whose EOA key would keep control.
+  - Until lockdown, the wallet's ECDSA owners keep full authority after the
+    wallet delay.
+  - Lockdown moves no funds: anything that does still waits out the timelock.
+    Clear what the owners queued before it with `cancelWallet`.
 - **Hybrid mode,** as in `HashSigExecutor`. With `ecdsaThreshold != 0`, every
   action (cancels and lock included) also needs ECDSA signatures from a signer
   set held in the module.
+  - A signer that is a contract (a smart account) approves the digest on chain
+    with `approveEcdsa` and takes a `v = 0` slot. Any number of them can sign
+    one bundle.
+  - The transaction sender can take a slot without approving.
 
 ### The safe default
 
@@ -236,10 +256,17 @@ don't choose schemes:
 
 There are two forms:
 
-- `safeDefaultNewWallet` creates a wallet that is locked down from birth.
+- `safeDefaultNewWallet` creates a wallet that is locked down from birth. Its
+  factory salt is bound to the caller, with a random tail. An open salt would
+  let anyone take the address, on this chain or another, with their own owners.
 - `safeDefaultUpgrade` is one batch for an existing wallet, proposed through its
-  normal flow. It configures the module, installs it, locks the wallet down and
-  cancels pending wallet-queue entries.
+  normal flow. In order, it:
+  1. configures the module;
+  2. installs it as executor;
+  3. calls the module's `lockSelf`, which removes the owners read on chain, so
+     a proposal cannot leave anyone behind with sole ECDSA control;
+  4. cancels the pending wallet-queue entries it was given. Entries queued
+     after the proposal was built survive until a `cancelWallet`.
 
 Both are pinned byte for byte against a Solidity rebuild, and run end to end on
 real wallets (`test/PQExecutorPlans.t.sol`). EIP-7702 accounts cannot be locked
