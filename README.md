@@ -318,7 +318,7 @@ moved between hosts.
 
 | | |
 |---|---|
-| CID (v1) | `bafybeidcsvk4bre23ghgvx5gfockumo4um4zwxu7shkoaecr4qljsqweqy` |
+| CID (v1) | `bafybeigijodwtzurl6ubwqupeyqvtldqaicnvqagk4ydmvlrhr7ctimbfa` |
 | Gateway | [multisig.wei.limo](https://multisig.wei.limo) |
 | Also resolves | [multisig.wei.is](https://multisig.wei.is) · [multisig.wei.domains](https://multisig.wei.domains) |
 | Any public gateway | `https://ipfs.io/ipfs/<cid>/` (browsing only: these share an origin, so the Bitcoin pages refuse to use a key or trust stored vaults there) |
@@ -329,7 +329,7 @@ against the source rather than trusted:
 ```bash
 node build.js
 ipfs add -r --cid-version 1 -Q --ignore ipfs.json dist
-# bafybeidcsvk4bre23ghgvx5gfockumo4um4zwxu7shkoaecr4qljsqweqy
+# bafybeigijodwtzurl6ubwqupeyqvtldqaicnvqagk4ydmvlrhr7ctimbfa
 ```
 
 `--ignore ipfs.json` is load-bearing. The footer shows the CID of the bundle it
