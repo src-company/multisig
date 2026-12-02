@@ -70,7 +70,7 @@ vm.runInContext(`
 `, Object.assign(sandbox, { STORE }));
 const NEEDED = ['pqTestnet', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS',
   'pqPendingSlot', 'pqPendingKey', 'pqAdoptPending', 'pqDeployContext', 'renderCreatePQ', 'deployGasEstimate',
-  'fmtDelay', 'fmtEta', 'pqStatusNow', 'PQ_EXECUTOR_BY_CHAIN', 'pqLockedVault', 'pqSigLabel', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr'];
+  'fmtDelay', 'fmtEta', 'pqStatusNow', 'PQ_EXECUTOR_BY_CHAIN', 'pqLockedVault', 'pqSigLabel', 'pqLastTxLine', 'pqVerifiedCached', 'PQ_VERIFY_CACHE', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr'];
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + NEEDED.map(n => `globalThis.${n} = ${n};`).join('\n'), sandbox);
 const { PQExec, ethers } = sandbox;
 
@@ -180,9 +180,24 @@ test('proposal actions follow status, signatures and whether you have signed', (
     ver: { pq: signed ? [{ keyIndex: 0, signature: '0x' }] : [], ecdsa: [] }, bundle: { ready } });
   const proposals = [prop('open', false, false), prop('open', true, true), prop('ready', true, true), prop('queued', true, true), prop('closed', true, true), prop('stale', true, true)];
   sandbox.S.pq = { [key]: { loading: false, dep: DEP, rows: [], op: { state, proposals } } };
-  const html = sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false);
-  const cards = html.split('<div class="tx">').slice(1);
-  assert.strictEqual(cards.length, 6);
+  // Finished proposals fold away until SHOW OLDER.
+  let html = sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false);
+  assert.strictEqual(html.split('<div class="tx">').length - 1, 4);
+  assert.match(html, /SHOW 2 OLDER/);
+  // Actionable first: the releasable one leads.
+  assert.match(html.split('<div class="tx">')[1], /doPQRelease\(2\)/);
+  sandbox.S.pqShowOlder = true;
+  html = sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false);
+  sandbox.S.pqShowOlder = false;
+  // Cards keep their proposal's own index in every action, whatever the order;
+  // read each one back by the index it was drawn for.
+  const byIndex = {};
+  for (const c of html.split('<button class="link-btn"')[0].split('<div class="tx">').slice(1)) {
+    const m = c.match(/doPQ\w+\((\d+)\)/);
+    byIndex[m ? m[1] : (/DONE/.test(c) ? '4' : '5')] = c;
+  }
+  const cards = [0, 1, 2, 3, 4, 5].map(i => byIndex[String(i)]);
+  assert.strictEqual(Object.keys(byIndex).length, 6);
   assert.match(cards[0], /doPQSign\(0\)/);
   assert.doesNotMatch(cards[0], /doPQSubmit/);
   assert.match(cards[1], /doPQSubmit\(1\)/);
@@ -292,7 +307,11 @@ test('a queued entry counts down and turns releasable on the clock; open ones sa
     { row, digest: '0x' + 'bb'.repeat(32), status: 'open', ver: { pq: [{ keyIndex: 0 }], ecdsa: [] }, bundle: { ready: false, needPQ: 1, needECDSA: 2 } },
   ];
   sandbox.S.pq = { [key]: { loading: false, dep: DEP, rows: [], op: { state, proposals } } };
-  const draw = () => sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false).split('<div class="tx">').slice(1);
+  // Ordering puts actionable proposals first, so find each card by what it is.
+  const draw = () => {
+    const cs = sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false).split('<div class="tx">').slice(1);
+    return [cs.find(c => /data-pq-eta|doPQRelease|IN TIMELOCK|READY TO RELEASE/.test(c)), cs.find(c => /NEEDS/.test(c))];
+  };
   let cards = draw();
   assert.match(cards[0], /IN TIMELOCK/);
   assert.match(cards[0], /data-pq-eta="1900000090">RELEASABLE IN 1M 30S/);
@@ -352,4 +371,42 @@ test('the screens route a vault locked to PQExecutor to QUANTUM, using the deplo
   assert.strictEqual(sandbox.pqSigLabel(vault()), '2/2 PQ + 2/2 WALLET');
   sandbox.S.pq = {};
   assert.strictEqual(sandbox.pqSigLabel(vault()), 'QUANTUM-SAFE');
+});
+
+test('an owner entered as a name is recognised as you once it resolves to your wallet', () => {
+  vm.runInContext(`you = ${JSON.stringify(OWNERS[0])};
+    var OWNER_NS_CHAIN = 1;
+    function previewName(raw) { return raw === 'me.wei' ? { state: 'ok', addr: ${JSON.stringify(OWNERS[0])} } : { state: 'pending' }; }`, sandbox);
+  const html = sandbox.renderCreatePQ({ net: 1, pq: true, owners: [{ addr: 'me.wei' }, { addr: 'them.wei' }] });
+  assert.match(html, /me\.wei[\s\S]*pq-you/);
+  assert.doesNotMatch(html, /id="cf-pq-0"/, 'your own row uses the key in this browser');
+  assert.match(html, /id="cf-pq-1"/, 'an unresolved name is still a co-owner to paste a key for');
+  vm.runInContext('previewName = undefined;', sandbox);
+});
+
+test('the last submit or release is linked to the explorer', () => {
+  const h = '0x' + 'ab'.repeat(32);
+  sandbox.S.pqLastTx = { hash: h, what: 'RELEASE', chainId: 11155111, state: 'CONFIRMED' };
+  vm.runInContext('var CHAINS = { 11155111: { explorer: "https://sepolia.etherscan.io" } };', sandbox);
+  assert.match(sandbox.pqLastTxLine(), new RegExp('RELEASE CONFIRMED[\\s\\S]*https://sepolia\\.etherscan\\.io/tx/' + h));
+  sandbox.S.pqLastTx = { hash: 'bad', what: 'RELEASE', chainId: 11155111, state: 'SENT' };
+  assert.strictEqual(sandbox.pqLastTxLine(), '');
+  sandbox.S.pqLastTx = null;
+});
+
+test('signature verification is cached on the digest, signatures and key set', () => {
+  let calls = 0;
+  const real = sandbox.PQExec.verifiedSignatures;
+  sandbox.PQExec.verifiedSignatures = () => { calls++; return { pq: [], ecdsa: [] }; };
+  const state = { keys: [{ id: '0x01' }], ecdsaSigners: ['0xaa'] };
+  const row = { pq_signatures: [{ id: 's1', signature: '0x1234' }] };
+  sandbox.PQ_VERIFY_CACHE.clear();
+  sandbox.pqVerifiedCached(row, '0xd1', state, DEP);
+  sandbox.pqVerifiedCached(row, '0xd1', state, DEP);
+  assert.strictEqual(calls, 1, 'a refresh with nothing new verifies nothing');
+  sandbox.pqVerifiedCached({ pq_signatures: [...row.pq_signatures, { id: 's2', signature: '0x5678' }] }, '0xd1', state, DEP);
+  assert.strictEqual(calls, 2, 'a new signature is verified');
+  sandbox.pqVerifiedCached(row, '0xd1', { ...state, keys: [{ id: '0x02' }] }, DEP);
+  assert.strictEqual(calls, 3, 'a key rotation re-verifies');
+  sandbox.PQExec.verifiedSignatures = real;
 });

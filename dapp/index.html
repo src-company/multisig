@@ -1653,6 +1653,27 @@ async function classifyVaultCode(addr, rp) {
   return 'foreign';
 }
 
+// The read-back after a deploy asks the app's own RPC, which can trail the
+// wallet's by a block or two. Read right after the receipt, a vault that
+// exists looks codeless and the deploy is reported as failed — a tester hit
+// exactly that. So wait for the reader to reach the receipt's block, and give
+// an empty answer a few more looks before believing it. A factory that really
+// is missing still fails, about half a minute later.
+async function classifyDeployedCode(addr, rp, blockNumber, tries = 8, gapMs = 4000) {
+  const reader = rp || provider;
+  let kind = null;
+  for (let i = 0; i < tries; i++) {
+    let head = null;
+    try { head = await reader.getBlockNumber(); } catch(_) {}
+    if (head === null || !blockNumber || head >= Number(blockNumber)) {
+      kind = await classifyVaultCode(addr, reader);
+      if (kind !== 'empty' && kind !== null) return kind;
+    }
+    if (i < tries - 1) await new Promise(r => setTimeout(r, gapMs));
+  }
+  return kind;
+}
+
 // I-1. executeQueued reverts NotReady(eta) for two unrelated failures: the hash
 // was never queued (eta 0 — cancelled, already executed, or a stale nonce), and
 // the hash is queued but its timelock has not run out. One selector, two very
@@ -8369,8 +8390,13 @@ function renderCreatePQ(c){
   const filled = c.owners.map((o, i) => ({ o, i })).filter(x => String(x.o.addr || '').trim());
   const rows = filled.map(({ o, i }) => {
     const a = String(o.addr).trim();
-    const isYou = you && a.toLowerCase() === String(you).toLowerCase();
-    const who = `<span class="pq-n">${String(i+1).padStart(2,'0')}</span><span class="mono">${esc(/^0x[0-9a-fA-F]{40}$/.test(a) ? shortAddr(a) : a)}</span>${o.label && !(isYou && /^you$/i.test(String(o.label).trim())) ? `<span class="dim">${esc(o.label)}</span>` : ''}`;
+    // A name (ross.wei) is "you" once it resolves to the connected wallet: the
+    // same cached lookup the owner rows above already made.
+    const isAddr = /^0x[0-9a-fA-F]{40}$/.test(a);
+    const pv = !isAddr && typeof previewName === 'function' ? previewName(a, OWNER_NS_CHAIN, render) : null;
+    const resolved = isAddr ? a : (pv && pv.state === 'ok' ? pv.addr : '');
+    const isYou = you && resolved && resolved.toLowerCase() === String(you).toLowerCase();
+    const who = `<span class="pq-n">${String(i+1).padStart(2,'0')}</span><span class="mono">${esc(isAddr ? shortAddr(a) : a)}</span>${!isAddr && resolved ? `<span class="dim mono">${esc(shortAddr(resolved))}</span>` : ''}${o.label && !(isYou && /^you$/i.test(String(o.label).trim())) ? `<span class="dim">${esc(o.label)}</span>` : ''}`;
     if(isYou) return `<div class="pq-row">${who}<span class="pq-you">YOU</span>
         <span class="pq-st ${pending ? 'pq-ok' : ''}">${pending ? '&#10003; KEY IN THIS BROWSER' : 'NO KEY YET'}</span></div>`;
     const k = String(o.pqKey || '').trim();
@@ -11493,6 +11519,22 @@ const doProposePQUpgrade = guardSubmit(prodProposePQUpgrade);
 const PQ_GRACE = 14 * 24 * 3600;
 const PQ_DEADLINE = 7 * 24 * 3600;
 
+// SLH-DSA verification is milliseconds per signature and every refresh used to
+// redo all of it, for every listed proposal, finished ones included. The answer
+// depends only on the digest, the signature rows and the on-chain key and
+// signer sets, so it is cached on exactly those.
+const PQ_VERIFY_CACHE = new Map();
+function pqVerifiedCached(row, digest, state, dep) {
+  const sigs = row.pq_signatures || [];
+  const key = [digest, sigs.map(x => x.id + ':' + String(x.signature || '').slice(-16)).sort().join(','),
+    state.keys.map(k => k.id).join(','), state.ecdsaSigners.join(','), dep.verifiers.slhdsa].join('|');
+  if (PQ_VERIFY_CACHE.has(key)) return PQ_VERIFY_CACHE.get(key);
+  const ver = window.PQExec.verifiedSignatures(sigs, digest, state, dep, { SlhDsa: window.SlhDsa });
+  if (PQ_VERIFY_CACHE.size > 500) PQ_VERIFY_CACHE.clear();
+  PQ_VERIFY_CACHE.set(key, ver);
+  return ver;
+}
+
 async function pqLoadOperating(v, dep) {
   const x = new ethers.Contract(dep.executor, window.PQExec.ABI, provider);
   const [cfg, keys, signers, delay] = await Promise.all([
@@ -11517,7 +11559,7 @@ async function pqLoadOperating(v, dep) {
   for (const row of rows) {
     let digest;
     try { digest = window.PQExec.proposalDigest(row, ctx); } catch (e) { continue; }
-    const ver = window.PQExec.verifiedSignatures(row.pq_signatures, digest, state, dep, { SlhDsa: window.SlhDsa });
+    const ver = pqVerifiedCached(row, digest, state, dep);
     proposals.push({ row, digest, ver, bundle: window.PQExec.bundleFrom(ver, state), eta: 0, status: 'open' });
   }
   await Promise.all(proposals.map(async p => {
@@ -11628,8 +11670,21 @@ const doPQSign = guardSubmit(prodPQSign);
 async function pqSend(w, to, data, what) {
   const tx = await w.signer.sendTransaction({ to, data });
   flash(what + ' SENT');
+  S.pqLastTx = { hash: tx.hash, what, chainId: S.chainId, state: 'SENT' };
+  render();
   const rc = await tx.wait();
-  flash(rc && rc.status === 1 ? what + ' CONFIRMED' : what + ' FAILED ON CHAIN');
+  const ok = rc && rc.status === 1;
+  S.pqLastTx = { hash: tx.hash, what, chainId: S.chainId, state: ok ? 'CONFIRMED' : 'FAILED ON CHAIN' };
+  flash(what + ' ' + S.pqLastTx.state);
+}
+
+// The last submit or release from this tab, linked, so it can be checked or
+// shared without digging through the wallet's history.
+function pqLastTxLine() {
+  const t = S.pqLastTx;
+  if (!t || t.chainId !== S.chainId || !/^0x[0-9a-fA-F]{64}$/.test(t.hash || '')) return '';
+  const ex = (CHAINS[S.chainId] || {}).explorer || 'https://etherscan.io';
+  return `<div class="row"><span>LAST</span><span>${esc(t.what)} ${esc(t.state)} &middot; <a href="${ex}/tx/${t.hash}" target="_blank" rel="noopener" style="color:var(--a);border-bottom:1px solid var(--ln);text-decoration:none">${esc(t.hash.slice(0, 10))}&hellip; &#8599;</a></span></div>`;
 }
 
 async function prodPQSubmit(i) {
@@ -11734,7 +11789,16 @@ function renderPQOperating(v, st, dep, locked) {
     <input class="inp" id="pq-new-data" placeholder="0x CALLDATA (OPTIONAL)" aria-label="Calldata" value="${esc(f.data || '')}" oninput="S.pqNew=Object.assign(S.pqNew||{},{data:this.value})">
     <button class="btn ${myIdx >= 0 ? 'btn-fill' : 'btn-disabled'} btn-w" onclick="${myIdx >= 0 ? 'doPQNew()' : ''}">PROPOSE AND SIGN</button>`;
   const now = NOW();
-  const list = op.proposals.length ? op.proposals.map((p, i) => {
+  // Actionable first (release, then collecting, then in timelock), newest first
+  // within each; finished ones fold away behind SHOW OLDER.
+  const RANK = { ready: 0, open: 1, queued: 2 };
+  const order = op.proposals.map((p, i) => i).sort((a, b) =>
+    (RANK[pqStatusNow(op.proposals[a], now)] ?? 3) - (RANK[pqStatusNow(op.proposals[b], now)] ?? 3) || a - b);
+  const live = order.filter(i => (RANK[pqStatusNow(op.proposals[i], now)] ?? 3) < 3);
+  const done = order.filter(i => (RANK[pqStatusNow(op.proposals[i], now)] ?? 3) === 3);
+  const shown = S.pqShowOlder ? order : live.concat(done.slice(0, live.length ? 0 : 3));
+  const hidden = order.length - shown.length;
+  const list = op.proposals.length ? shown.map(i => [op.proposals[i], i]).map(([p, i]) => {
     const r = p.row;
     const status = pqStatusNow(p, now);
     const mineSigned = p.ver.pq.some(x => x.keyIndex === myIdx) && (!isHybridSigner || p.ver.ecdsa.some(x => x.signer === String(you).toLowerCase()));
@@ -11756,8 +11820,9 @@ function renderPQOperating(v, st, dep, locked) {
     return `<div class="tx"><div class="row"><span>${what}</span><span>${PQ_STATUS[status] || esc(status)}</span></div>
       <div class="row"><span>${esc(r.description || '')}</span><span>${counts}</span></div>
       ${need || clock ? `<div class="row"><span></span><span>${clock || need}</span></div>` : ''}${actions}</div>`;
-  }).join('') : '<div class="admin-note">NO POST-QUANTUM PROPOSALS YET.</div>';
-  return head + form + `<div class="sec"><span>PROPOSALS</span><span class="line"></span></div>` + list;
+  }).join('') + (hidden > 0 ? `<button class="link-btn" onclick="S.pqShowOlder=true;render()">SHOW ${hidden} OLDER</button>` : S.pqShowOlder && done.length ? `<button class="link-btn" onclick="S.pqShowOlder=false;render()">HIDE OLDER</button>` : '')
+    : '<div class="admin-note">NO POST-QUANTUM PROPOSALS YET.</div>';
+  return head + pqLastTxLine() + form + `<div class="sec"><span>PROPOSALS</span><span class="line"></span></div>` + list;
 }
 
 function renderPQ(v, mob) {
@@ -14141,7 +14206,7 @@ async function deployOnChain(k){
     // this step, and asks that it check the code is the audited build and that
     // the vault came up holding the configuration that was asked for, not just
     // that something is there.
-    const kind = await classifyVaultCode(walletAddr, rp);
+    const kind = await classifyDeployedCode(walletAddr, rp, receipt.blockNumber);
     if(kind === 'empty'){
       step.status='failed'; step.err='NO CODE AT ADDRESS — FACTORY MISSING?'; step.txHash=receipt.hash; render(); return 'failed';
     }
@@ -14247,7 +14312,7 @@ async function deployOnChain(k){
           // mid-check never sits at CONFIRMING with no answer coming.
           step.status='failed';
         }
-        const kind = await classifyVaultCode(ctx.minedAddr, rp);
+        const kind = blk ? await classifyDeployedCode(ctx.minedAddr, rp, blk) : await classifyVaultCode(ctx.minedAddr, rp);
         if((kind === 'clone' || kind === '7702') && await vaultMatchesCtx(ctx.minedAddr, ctx, rp) === true){
           step.status='done'; step.err=null; step.blocked=false; step.verified=true;
           step.address=ctx.minedAddr; d.lastVaultAddr=ctx.minedAddr;

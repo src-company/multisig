@@ -48,7 +48,7 @@ function grab(name) {
 const NEEDED = [
   'NETS', 'IMPLEMENTATION', 'WNS_CHAIN_ID', 'RESUME_MAX_AGE', 'FACTORY',
   'syncCreateNet', 'toggleClone', 'deployGasEstimate',
-  'buildInitcode', 'expectedCloneCode', 'classifyVaultCode', 'mineVanitySalt',
+  'buildInitcode', 'expectedCloneCode', 'classifyVaultCode', 'classifyDeployedCode', 'mineVanitySalt',
   '_sameAddr', '_findResume', '_resumeValid', '_resumeLeft',
   // Lifted rather than stubbed. The overlay's address line is the only place the
   // vault address can be taken off the screen before anything is signed, and a
@@ -64,6 +64,7 @@ const NEEDED = [
 // for so that what is being asserted is the dapp's arithmetic and not ethers'.
 const sandbox = {
   console,
+  setTimeout,
   S: { chainId: 1, cf: null, deploy: null },
   CHAINS: { 1: {}, 8453: {}, 4326: {}, 4663: {}, 42161: {}, 10: {}, 11155111: {}, 84532: {} },
   MULTISIG_ABI: [],
@@ -94,7 +95,7 @@ for (const n of NEEDED) {
 }
 const {
   NETS, IMPLEMENTATION, WNS_CHAIN_ID, syncCreateNet, toggleClone, deployGasEstimate,
-  buildInitcode, expectedCloneCode, classifyVaultCode, mineVanitySalt,
+  buildInitcode, expectedCloneCode, classifyVaultCode, classifyDeployedCode, mineVanitySalt,
   _sameAddr, _findResume, _resumeValid, _resumeLeft, renderDeployOverlay,
 } = sandbox;
 
@@ -190,6 +191,26 @@ test('the initcode deploys exactly the runtime the app checks for', () => {
   assert.equal((runtime.length - 2) / 2, 45, 'the audited clone is 45 bytes');
   assert.ok(init.slice(2).startsWith('602d'), 'and the copier returns 0x2d = 45 of them');
   assert.ok(runtime.includes(IMPLEMENTATION.slice(2).toLowerCase()), 'delegating to the audited implementation');
+});
+
+test('a reader that trails the wallet is waited for, not reported as a missing factory', async () => {
+  // The app's RPC is two blocks behind the receipt and has no code yet; it
+  // catches up on the third look. Before, the first look decided: FACTORY MISSING.
+  let head = 98, looks = 0;
+  const lagging = {
+    getBlockNumber: async () => head++,
+    getCode: async () => (++looks < 2 ? '0x' : expectedCloneCode(IMPLEMENTATION)),
+  };
+  assert.equal(await classifyDeployedCode('0x0', lagging, 100, 8, 0), 'clone');
+  assert.ok(head >= 100, 'nothing was read before the reader reached the receipt block');
+  // A factory that really is missing still comes back empty, after its retries.
+  let reads = 0;
+  const empty = { getBlockNumber: async () => 200, getCode: async () => { reads++; return '0x'; } };
+  assert.equal(await classifyDeployedCode('0x0', empty, 100, 3, 0), 'empty');
+  assert.equal(reads, 3);
+  // A chain that will not answer stays unanswered, never 'empty'.
+  const down = { getBlockNumber: async () => { throw new Error('down'); }, getCode: async () => { throw new Error('down'); } };
+  assert.equal(await classifyDeployedCode('0x0', down, 100, 2, 0), null);
 });
 
 test('code at the address is classified, not assumed', () => {
