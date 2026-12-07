@@ -311,8 +311,9 @@ package tree. ethers is vendored beside it.
 It runs on all eight deployed chains, reads balances and Chainlink prices per
 chain, and coordinates proposals and signatures off-chain through a self-hosted
 PostgREST database ([`db/`](db/)). Links are hash-based — `#1/0xVAULT` opens a
-vault and `#1/0xVAULT/tx/7` opens a single proposal — so a link survives being
-moved between hosts.
+vault, `#1/0xVAULT/tx/7` opens a single proposal and `#1/0xVAULT/propose/<calls>`
+opens the transaction builder filled in (base64url JSON of `[{to, value, data}]`;
+see the docs' TX BUILDER) — so a link survives being moved between hosts.
 
 ### Hosted on IPFS
 
