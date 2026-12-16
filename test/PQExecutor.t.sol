@@ -938,23 +938,6 @@ contract PQExecutorTest is Test {
         pq.lockWallet(address(w), desc, FOREVER, s, "");
     }
 
-    /// @dev M-1 (b) / L-12: with the executor changed away from it (a surviving
-    /// entry, or a mistake), a locked wallet still acts through the module as
-    /// its sole owner — and can put the executor back.
-    function test_audit2_recoveryThroughOwnerPath() public {
-        Multisig w = _deploy();
-        _lockNow(w, _noHashes(), 0, 0);
-        vm.prank(address(w));
-        w.setExecutor(address(0));
-        bytes32 d = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 1, 1, 1), "");
-        assertEq(address(sink).balance, 1);
-        bytes memory fix = abi.encodeCall(Multisig.setExecutor, (address(pq)));
-        d = _digest(w, address(w), 0, fix);
-        pq.execute(address(w), address(w), 0, fix, FOREVER, 0, _two(d, 0, 2, 1, 2), "");
-        assertEq(w.executor(), address(pq));
-    }
-
     /// @dev L-1: the signed deadline also bounds release, to deadline + delay.
     function test_audit2_releaseBoundedByDeadline() public {
         Multisig w = _deployWith(_inputs(), 2, 1 days);
@@ -1059,25 +1042,6 @@ contract PQExecutorTest is Test {
         one[0] = PQExecutor.KeyInput(address(new MockAlwaysTrue()), hex"01");
         vm.expectRevert(PQExecutor.InvalidConfig.selector);
         pq.configure(one, 1, none, 0);
-    }
-
-    /// @dev L-12: a locked wallet regains ERC-1271 through approveWallet.
-    function test_audit2_approveWalletRestoresErc1271() public {
-        Multisig w = _deploy();
-        _lockNow(w, _noHashes(), 0, 0);
-        bytes32 msgHash = keccak256("order");
-        bytes32 safe = keccak256(
-            abi.encodePacked(
-                "\x19\x01", w.DOMAIN_SEPARATOR(), keccak256(abi.encode(keccak256("SafeMessage(bytes32 hash)"), msgHash))
-            )
-        );
-        bytes memory slot = abi.encodePacked(bytes32(uint256(uint160(address(pq)))), bytes32(0), uint8(0));
-        vm.expectRevert(Multisig.InvalidSig.selector);
-        w.isValidSignature(msgHash, slot);
-        bytes32 ad = pq.getApproveWalletHash(address(w), safe, true, _nonce(w), _epoch(w), FOREVER);
-        pq.approveWallet(address(w), safe, true, FOREVER, _two(ad, 0, 1, 1, 1), "");
-        assertEq(w.isValidSignature(msgHash, slot), bytes4(0x1626ba7e));
-        assertEq(_nonce(w), 1, "approveWallet consumes the nonce");
     }
 
     /// @dev I-8: only low-s ECDSA signatures count.
@@ -1256,6 +1220,15 @@ contract PQExecutorTest is Test {
     function test_mythos_lockChecksResult() public {
         Multisig w = _deploy();
         vm.mockCall(address(w), abi.encodeWithSignature("threshold()"), abi.encode(uint16(2)));
+        bytes32 lh = pq.getLockHash(address(w), _noHashes(), _epoch(w), FOREVER);
+        vm.expectRevert(PQExecutor.LockFailed.selector);
+        pq.lockWallet(address(w), _noHashes(), FOREVER, _two(lh, 0, 0, 1, 0), "");
+    }
+
+    /// ...including an executor that is no longer this module.
+    function test_mythos_lockChecksExecutor() public {
+        Multisig w = _deploy();
+        vm.mockCall(address(w), abi.encodeWithSignature("executor()"), abi.encode(address(0xBAD)));
         bytes32 lh = pq.getLockHash(address(w), _noHashes(), _epoch(w), FOREVER);
         vm.expectRevert(PQExecutor.LockFailed.selector);
         pq.lockWallet(address(w), _noHashes(), FOREVER, _two(lh, 0, 0, 1, 0), "");

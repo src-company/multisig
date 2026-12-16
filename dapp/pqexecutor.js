@@ -40,7 +40,6 @@
     'function spent(address multisig, bytes32 digest) view returns (bool)',
     'function lockWallet(address multisig, bytes32[] txHashes, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
     'function lockSelf(bytes32[] txHashes)',
-    'function approveWallet(address multisig, bytes32 hash, bool ok, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
     'function deconfigure()',
     'function queuedUntil(address multisig, bytes32 hash) view returns (uint256)',
     'function approveEcdsa(address multisig, bytes32 hash, bool ok)',
@@ -58,7 +57,6 @@
     'function getCancelHash(address multisig, bytes32[] hashes, uint32 epoch, uint48 deadline) view returns (bytes32)',
     'function getCancelWalletHash(address multisig, bytes32[] txHashes, uint32 epoch, uint48 deadline) view returns (bytes32)',
     'function getLockHash(address multisig, bytes32[] txHashes, uint32 epoch, uint48 deadline) view returns (bytes32)',
-    'function getApproveWalletHash(address multisig, bytes32 hash, bool ok, uint32 nonce, uint32 epoch, uint48 deadline) view returns (bytes32)',
     'event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 epoch)',
     'event HybridConfigured(address indexed multisig, uint256 signers, uint16 ecdsaThreshold)',
     'event Executed(address indexed multisig, bytes32 indexed hash, uint32 nonce)',
@@ -67,7 +65,6 @@
     'event Cancelled(address indexed multisig, bytes32 indexed hash)',
     'event WalletCancelled(address indexed multisig, bytes32 indexed txHash)',
     'event WalletLocked(address indexed multisig, uint256 ownersRemoved)',
-    'event WalletApproved(address indexed multisig, bytes32 indexed hash, bool ok)',
   ];
 
   // The wallet functions the plans call (src/Multisig.sol).

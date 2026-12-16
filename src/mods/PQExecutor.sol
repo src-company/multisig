@@ -9,7 +9,6 @@ interface IMultisigOwners {
     function removeOwner(address prevOwner, address owner) external payable;
     function setThreshold(uint256 threshold) external payable;
     function batch(address[] calldata targets, uint256[] calldata values, bytes[] calldata datas) external payable;
-    function approve(bytes32 hash, bool ok) external payable;
 }
 
 interface IMultisigView {
@@ -17,6 +16,7 @@ interface IMultisigView {
     function threshold() external view returns (uint16);
     function queued(bytes32 txHash) external view returns (uint256);
     function getOwners() external view returns (address[] memory);
+    function executor() external view returns (address);
 }
 
 /// @title PQExecutor
@@ -64,14 +64,10 @@ interface IMultisigView {
 /// planted off-list by an earlier wallet `delegateCall` cannot be seen on chain:
 /// a lock certifies only wallets that never ran untrusted delegatecall code.
 ///
-/// RECOVERY. Every call into the wallet carries a v = 0 slot naming this module,
-/// so as sole owner at threshold 1 it can still act through the wallet's owner
-/// path if the executor is ever changed away (through the wallet's timelock when
-/// that is non-zero). It follows that changing the executor does NOT revoke this
-/// module's keys. To migrate a locked wallet, hand ownership over and disarm
-/// this module in the same batch: add the new owner, `setExecutor(newModule)`,
-/// remove this module as owner, and call `deconfigure()` here last. A wallet that
-/// leaves this module armed can still be moved by the old keys.
+/// CHANGING THE EXECUTOR. A locked wallet acts only while this module is its
+/// executor, and there is no other way in: switching the executor away freezes
+/// the wallet unless the same batch first adds the new owner and removes this
+/// module as owner. Call `deconfigure()` last to clear the keys held here.
 ///
 /// BRAKES, immediate at threshold. `cancel` (this module's queue) and
 /// `cancelWallet` (the wallet's queue) each take a LIST of entries and skip ones
@@ -105,8 +101,7 @@ interface IMultisigView {
 /// large owner sets cannot be locked in one transaction. Signature sizes are
 /// verifier-specific (WOTS/XMSS 2,272 + 32 * height bytes, SLH-DSA-SHA2-128s
 /// 7,856), and a transaction must stay under the ~128 KB public mempools relay.
-/// A locked wallet has no ERC-1271 owner key: `approveWallet` approves a hash in
-/// the wallet's own `approve` registry instead.
+/// A locked wallet cannot produce ERC-1271 signatures.
 ///
 /// The constructor refuses a `0x1111`-marked (guard) address.
 contract PQExecutor {
@@ -131,7 +126,6 @@ contract PQExecutor {
     event Cancelled(address indexed multisig, bytes32 indexed hash);
     event WalletCancelled(address indexed multisig, bytes32 indexed txHash);
     event WalletLocked(address indexed multisig, uint256 ownersRemoved);
-    event WalletApproved(address indexed multisig, bytes32 indexed hash, bool ok);
     event EcdsaApproved(address indexed multisig, address indexed signer, bytes32 indexed hash, bool ok);
 
     error InvalidSig();
@@ -212,8 +206,6 @@ contract PQExecutor {
         keccak256("PQCancelWallet(address multisig,bytes32[] txHashes,uint32 epoch,uint48 deadline)");
     bytes32 constant LOCK_TYPEHASH =
         keccak256("PQLockWallet(address multisig,bytes32[] txHashes,uint32 epoch,uint48 deadline)");
-    bytes32 constant APPROVE_WALLET_TYPEHASH =
-        keccak256("PQApproveWallet(address multisig,bytes32 hash,bool ok,uint32 nonce,uint32 epoch,uint48 deadline)");
 
     mapping(address multisig => Config) public configs;
     mapping(address multisig => Key[]) internal _keys;
@@ -416,12 +408,6 @@ contract PQExecutor {
         uint256 w = size / 32 + 1;
         uint256 g = minGas;
         require(gasleft() >= g + g / 12 + 80_000 + 64 * w + w * w / 64, LowGas());
-    }
-
-    function _useNonce(address multisig) internal returns (uint32 n) {
-        Config storage c = configs[multisig];
-        n = c.nonce;
-        c.nonce = n + 1;
     }
 
     function _dispatch(
@@ -645,38 +631,13 @@ contract PQExecutor {
     /// earlier wallet delegateCall: a lock certifies only wallets that never
     /// ran untrusted delegateCall code.
     function _checkLocked(address multisig, bytes32[] calldata txHashes) internal view {
-        address[] memory owners = IMultisigView(multisig).getOwners();
-        require(
-            owners.length == 1 && owners[0] == address(this) && IMultisigView(multisig).threshold() == 1, LockFailed()
-        );
+        IMultisigView w = IMultisigView(multisig);
+        address[] memory owners = w.getOwners();
+        require(owners.length == 1 && owners[0] == address(this), LockFailed());
+        require(w.threshold() == 1 && w.executor() == address(this), LockFailed());
         for (uint256 i; i != txHashes.length; ++i) {
             require(IMultisigView(multisig).queued(txHashes[i]) == 0, LockFailed());
         }
-    }
-
-    /// @dev Approves (or revokes) `hash` in the wallet's own `approve`
-    /// registry, at threshold — which this module can do as the wallet's
-    /// owner. On a locked wallet that is the only way to satisfy ERC-1271
-    /// (Multisig.isValidSignature accepts an owner's on-chain approval of the
-    /// SafeMessage digest). Consumes the execute nonce.
-    function approveWallet(
-        address multisig,
-        bytes32 hash,
-        bool ok,
-        uint48 deadline,
-        Sig[] calldata sigs,
-        bytes calldata ecdsa
-    ) public {
-        require(block.timestamp <= deadline, Expired(deadline));
-        _authorize(multisig, _useApproveHash(multisig, hash, ok, deadline), sigs, ecdsa);
-        IMultisigOwners(multisig).approve(hash, ok);
-        emit WalletApproved(multisig, hash, ok);
-    }
-
-    /// @dev Consumes the nonce and returns the wallet-approval digest it signs.
-    function _useApproveHash(address multisig, bytes32 hash, bool ok, uint48 deadline) internal returns (bytes32) {
-        uint32 n = _useNonce(multisig);
-        return getApproveWalletHash(multisig, hash, ok, n, configs[multisig].epoch, deadline);
     }
 
     /// @dev EIP-7702 delegated EOAs carry 0xef0100 ‖ delegate as their code.
@@ -689,20 +650,17 @@ contract PQExecutor {
     /// @dev Hybrid mode, for ECDSA signers that cannot sign — smart accounts:
     /// approve a digest on chain, then occupy a v = 0 slot in any bundle
     /// carrying it. Approvals are per wallet and per digest; every digest binds
-    /// a deadline, and execute and wallet-approval digests a nonce too, while
+    /// a deadline, and execute digests a nonce too, while
     /// cancels and locks are one-shot.
     function approveEcdsa(address multisig, bytes32 hash, bool ok) public {
         ecdsaApproved[multisig][msg.sender][hash] = ok;
         emit EcdsaApproved(multisig, msg.sender, hash, ok);
     }
 
-    /// @dev Calls the wallet. The v = 0 slot naming this module is ignored
-    /// while it is the wallet's executor (the bypass skips verification), and
-    /// is a valid owner signature once it is the sole owner at threshold 1 —
-    /// the recovery path if the wallet's executor is ever changed away.
+    /// @dev Calls the wallet as its executor. No signatures are passed, so this
+    /// only succeeds while this module is the wallet's executor.
     function _walletExec(address multisig, address target, uint256 value, bytes memory data) internal {
-        IMultisig(multisig)
-            .execute(target, value, data, abi.encodePacked(uint256(uint160(address(this))), bytes32(0), uint8(0)));
+        IMultisig(multisig).execute(target, value, data, "");
     }
 
     /// @dev Runs the first `count` calls of `datas` on the wallet itself, in
@@ -797,14 +755,6 @@ contract PQExecutor {
         return _typed(
             keccak256(abi.encode(LOCK_TYPEHASH, multisig, keccak256(abi.encodePacked(txHashes)), epoch, deadline))
         );
-    }
-
-    function getApproveWalletHash(address multisig, bytes32 hash, bool ok, uint32 nonce, uint32 epoch, uint48 deadline)
-        public
-        view
-        returns (bytes32)
-    {
-        return _typed(keccak256(abi.encode(APPROVE_WALLET_TYPEHASH, multisig, hash, ok, nonce, epoch, deadline)));
     }
 
     /// @dev A queued entry's eta, or 0 if it is not queued.
