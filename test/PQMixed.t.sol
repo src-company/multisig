@@ -125,7 +125,7 @@ contract PQMixedTest is Test {
         PQExecutor.Key[] memory stored = pq.getKeys(address(this));
         for (uint256 i; i < 3; ++i) {
             // Stateful keys burned leaf 2; the stateless SLH-DSA key burned nothing.
-            assertEq(pq.isUsed(stored[i].id, 2), kind[i] != 1);
+            assertEq(pq.isUsed(keccak256(stored[i].publicKey), 2), kind[i] != 1);
         }
     }
 

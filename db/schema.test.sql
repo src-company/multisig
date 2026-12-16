@@ -208,36 +208,36 @@ PERFORM t_ok(NOT has_table_privilege('anon', 'pq_proposals', 'INSERT') AND NOT h
              'anon cannot write PQ tables directly');
 PERFORM t_ok(has_table_privilege('reader', 'pq_proposals', 'SELECT') AND has_table_privilege('reader', 'pq_keys', 'SELECT'),
              'a session reader can read PQ keys and proposals');
-PERFORM t_ok(NOT has_function_privilege('anon', 'put_pq_proposal(uuid,integer,text,integer,integer,bigint,text,numeric,text,text[],text,text,text,text,integer,text)', 'EXECUTE')
+PERFORM t_ok(NOT has_function_privilege('anon', 'put_pq_proposal(uuid,integer,text,integer,integer,bigint,bigint,text,numeric,text,text[],text,text,text,text,integer,text)', 'EXECUTE')
              AND NOT has_function_privilege('anon', 'put_pq_signature(uuid,text,text,integer,text)', 'EXECUTE'),
              'anon cannot call the PQ writer RPCs');
-PERFORM t_ok(has_function_privilege('proposal_writer', 'put_pq_proposal(uuid,integer,text,integer,integer,bigint,text,numeric,text,text[],text,text,text,text,integer,text)', 'EXECUTE')
+PERFORM t_ok(has_function_privilege('proposal_writer', 'put_pq_proposal(uuid,integer,text,integer,integer,bigint,bigint,text,numeric,text,text[],text,text,text,text,integer,text)', 'EXECUTE')
              AND has_function_privilege('proposal_writer', 'put_pq_signature(uuid,text,text,integer,text)', 'EXECUTE'),
              'proposal_writer holds both PQ writer RPCs');
 PERFORM t_ok(NOT has_function_privilege('metadata_writer', 'put_pq_signature(uuid,text,text,integer,text)', 'EXECUTE'),
              'metadata_writer cannot add a PQ signature');
 PERFORM set_config('request.jwt.claims', '{"role":"metadata_writer"}', true);
 BEGIN
-  PERFORM put_pq_proposal(w, 1, 'lock', 0, 0, NULL, NULL, NULL, NULL, NULL, '0x' || repeat('a1',32), NULL,
+  PERFORM put_pq_proposal(w, 1, 'lock', 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '0x' || repeat('a1',32), NULL,
                           'ecdsa', A_LC, NULL, '0x' || repeat('11',64) || '1b');
   RAISE EXCEPTION 'UNCAUGHT PQ proposal accepted without the verifier role';
 EXCEPTION WHEN insufficient_privilege THEN
   PERFORM t_ok(true, 'put_pq_proposal refuses a caller without the proposal_writer claim');
 END;
 PERFORM set_config('request.jwt.claims', '{"role":"proposal_writer"}', true);
-t := put_pq_proposal(w, 1, 'execute', 3, 2, 4102444800, B, 12345678901234567890123::numeric, '0xabcd', NULL,
+t := put_pq_proposal(w, 1, 'execute', 3, 2, 4102444800, 50000, B, 12345678901234567890123::numeric, '0xabcd', NULL,
                      '0x' || repeat('A2',32), 'pay', 'pq', '0x' || repeat('c1',32), 0, '0x' || repeat('ee',7856));
 PERFORM t_ok((SELECT count(*) FROM pq_signatures WHERE proposal_id=t) = 1, 'a PQ proposal commits with its first signature');
 PERFORM t_ok((SELECT proposed_by FROM pq_proposals WHERE id=t) = '0x' || repeat('c1',32)
              AND (SELECT digest FROM pq_proposals WHERE id=t) = '0x' || repeat('a2',32)
              AND (SELECT target FROM pq_proposals WHERE id=t) = lower(B),
              'proposed_by is the first signer; digest and target are stored lowercase');
-PERFORM t_ok(put_pq_proposal(w, 1, 'execute', 3, 2, 4102444800, B, 12345678901234567890123::numeric, '0xabcd', NULL,
+PERFORM t_ok(put_pq_proposal(w, 1, 'execute', 3, 2, 4102444800, 50000, B, 12345678901234567890123::numeric, '0xabcd', NULL,
                              '0x' || repeat('a2',32), 'other', 'ecdsa', A_LC, NULL, '0x' || repeat('11',64) || '1c') = t,
              'the same digest lands on the same proposal');
 PERFORM t_ok((SELECT description FROM pq_proposals WHERE id=t) = 'pay', 'a second proposer does not rewrite the description');
 BEGIN
-  PERFORM put_pq_proposal(w, 1, 'execute', 4, 2, 4102444800, B, 0, '0x', NULL,
+  PERFORM put_pq_proposal(w, 1, 'execute', 4, 2, 4102444800, 50000, B, 0, '0x', NULL,
                           '0x' || repeat('a2',32), NULL, 'ecdsa', A_LC, NULL, '0x' || repeat('11',64) || '1c');
   RAISE EXCEPTION 'UNCAUGHT a stored digest was signed over different fields';
 EXCEPTION WHEN OTHERS THEN
@@ -250,14 +250,14 @@ n := put_pq_signature(t, 'pq', '0x' || repeat('C2',32), 1, '0x' || repeat('cc',1
 PERFORM t_ok(n = 3 AND (SELECT signature FROM pq_signatures WHERE proposal_id=t AND signer='0x' || repeat('c2',32)) = '0x' || repeat('cc',100),
              'a re-sign by the same signer replaces its row');
 BEGIN
-  PERFORM put_pq_proposal(w, 1, 'execute', 5, 2, 4102444800, B, 0, NULL, NULL,
+  PERFORM put_pq_proposal(w, 1, 'execute', 5, 2, 4102444800, 50000, B, 0, NULL, NULL,
                           '0x' || repeat('a3',32), NULL, 'ecdsa', A_LC, NULL, '0x' || repeat('11',64) || '1c');
   RAISE EXCEPTION 'UNCAUGHT an execute proposal without calldata was stored';
 EXCEPTION WHEN check_violation THEN
   PERFORM t_ok(true, 'an execute proposal missing a field is refused by its shape');
 END;
 BEGIN
-  PERFORM put_pq_proposal(w, 1, 'cancel', NULL, 2, NULL, NULL, NULL, NULL, ARRAY['0x' || repeat('b1',32), '0xzz'],
+  PERFORM put_pq_proposal(w, 1, 'cancel', NULL, 2, 4102444800, NULL, NULL, NULL, NULL, ARRAY['0x' || repeat('b1',32), '0xzz'],
                           '0x' || repeat('a4',32), NULL, 'ecdsa', A_LC, NULL, '0x' || repeat('11',64) || '1c');
   RAISE EXCEPTION 'UNCAUGHT a malformed cancel hash was stored';
 EXCEPTION WHEN check_violation THEN
@@ -269,10 +269,27 @@ BEGIN
 EXCEPTION WHEN check_violation THEN
   PERFORM t_ok(true, 'an ECDSA signature must be exactly 65 bytes');
 END;
-PERFORM t_ok(put_pq_proposal(w, 1, 'cancelWallet', NULL, 2, NULL, NULL, NULL, NULL, ARRAY['0x' || repeat('b1',32)],
+PERFORM t_ok(put_pq_proposal(w, 1, 'cancelWallet', NULL, 2, 4102444800, NULL, NULL, NULL, NULL, ARRAY['0x' || repeat('b1',32)],
                              '0x' || repeat('a5',32), NULL, 'ecdsa', A_LC, NULL, '0x' || repeat('11',64) || '1c') IS NOT NULL,
              'a cancelWallet proposal with hashes is stored');
-PERFORM t_ok((deployment_status()->>'schema_version')::int = 20261201 AND (deployment_status()->>'writes_verified')::boolean,
+BEGIN
+  PERFORM put_pq_proposal(w, 1, 'cancel', NULL, 2, NULL, NULL, NULL, NULL, NULL, ARRAY['0x' || repeat('b1',32)],
+                          '0x' || repeat('a6',32), NULL, 'ecdsa', A_LC, NULL, '0x' || repeat('11',64) || '1c');
+  RAISE EXCEPTION 'UNCAUGHT a cancel without a deadline was stored';
+EXCEPTION WHEN OTHERS THEN
+  GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
+  PERFORM t_ok(msg LIKE '%deadline%required%', 'a cancel without a signed deadline is refused');
+END;
+BEGIN
+  PERFORM put_pq_proposal(w, 1, 'execute', 6, 2, 4102444800, NULL, B, 0, '0x', NULL,
+                          '0x' || repeat('a7',32), NULL, 'ecdsa', A_LC, NULL, '0x' || repeat('11',64) || '1c');
+  RAISE EXCEPTION 'UNCAUGHT an execute without a gas floor was stored';
+EXCEPTION WHEN OTHERS THEN
+  GET STACKED DIAGNOSTICS msg = MESSAGE_TEXT;
+  PERFORM t_ok(msg LIKE '%gas floor%required%', 'an execute without a signed gas floor is refused');
+END;
+PERFORM t_ok((SELECT min_gas FROM pq_proposals WHERE id=t) = 50000, 'the signed gas floor is stored');
+PERFORM t_ok((deployment_status()->>'schema_version')::int = 20261216 AND (deployment_status()->>'writes_verified')::boolean,
              'deployment_status reports the PQ schema version with writes verified');
 
 RAISE NOTICE '--- all regression checks passed ---';

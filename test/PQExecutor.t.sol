@@ -8,11 +8,16 @@ import {HashSigExecutor} from "../src/mods/HashSigExecutor.sol";
 import {WotsXmssVerifier} from "../src/mods/verifiers/WotsXmssVerifier.sol";
 import {IPQVerifier, STATELESS} from "../src/mods/interfaces/IPQVerifier.sol";
 import {HashSigSigner} from "./HashSigExecutor.t.sol";
+import {SlhDsaSha2_128sVerifier} from "../src/mods/verifiers/SlhDsaSha2_128sVerifier.sol";
 
 /// @dev A stand-in stateless scheme: valid iff the signature is
 /// keccak256(publicKey, digest). Lets the executor's stateless path and
 /// mixed-scheme wallets be tested independently of any real scheme.
 contract MockStatelessVerifier is IPQVerifier {
+    function validKey(bytes calldata) external pure returns (bool) {
+        return true;
+    }
+
     function verify(bytes calldata publicKey, bytes32 digest, bytes calldata signature)
         external
         pure
@@ -25,6 +30,10 @@ contract MockStatelessVerifier is IPQVerifier {
 
 /// @dev Accepts anything as one-time index 5: isolates the executor's burn.
 contract MockFixedIndexVerifier is IPQVerifier {
+    function validKey(bytes calldata) external pure returns (bool) {
+        return true;
+    }
+
     function verify(bytes calldata, bytes32, bytes calldata signature) external pure returns (bool, uint256) {
         // Empty input is configure's probe; anything else is "valid at index 5".
         return signature.length == 0 ? (false, 0) : (true, 5);
@@ -33,6 +42,10 @@ contract MockFixedIndexVerifier is IPQVerifier {
 
 /// @dev Answers configure's probe with "valid": refused as a verifier.
 contract MockAlwaysTrue is IPQVerifier {
+    function validKey(bytes calldata) external pure returns (bool) {
+        return true;
+    }
+
     function verify(bytes calldata, bytes32, bytes calldata) external pure returns (bool, uint256) {
         return (true, 1);
     }
@@ -166,7 +179,7 @@ contract PQExecutorTest is Test {
     }
 
     function _digest(Multisig w, address to, uint256 value, bytes memory data) internal view returns (bytes32) {
-        return pq.getExecuteHash(address(w), to, value, data, _nonce(w), _epoch(w), FOREVER);
+        return pq.getExecuteHash(address(w), to, value, data, _nonce(w), _epoch(w), FOREVER, 0);
     }
 
     function _noHashes() internal pure returns (bytes32[] memory) {}
@@ -327,12 +340,12 @@ contract PQExecutorTest is Test {
     function test_execute_wots() public {
         Multisig w = _deploy();
         bytes32 d = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, _two(d, 0, 0, 1, 0), "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 0, 1, 0), "");
         assertEq(address(sink).balance, 1);
         PQExecutor.Key[] memory ks = pq.getKeys(address(w));
-        assertTrue(pq.isUsed(ks[0].id, 0));
-        assertTrue(pq.isUsed(ks[1].id, 0));
-        assertFalse(pq.isUsed(ks[2].id, 0));
+        assertTrue(pq.isUsed(keccak256(ks[0].publicKey), 0));
+        assertTrue(pq.isUsed(keccak256(ks[1].publicKey), 0));
+        assertFalse(pq.isUsed(keccak256(ks[2].publicKey), 0));
         assertEq(ks[0].id, pq.keyId(address(wots), inputs[0].publicKey));
     }
 
@@ -340,19 +353,19 @@ contract PQExecutorTest is Test {
         Multisig w = _deploy();
         bytes32 d = _digest(w, address(sink), 1, "");
         PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
         vm.expectRevert(PQExecutor.InvalidSig.selector); // nonce moved
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
     }
 
     function test_execute_revertOneTimeReused() public {
         Multisig w = _deploy();
         bytes32 d = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, _two(d, 0, 0, 1, 0), "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 0, 1, 0), "");
         d = _digest(w, address(sink), 2, "");
         PQExecutor.Sig[] memory s = _two(d, 0, 1, 1, 0); // key 1 reuses leaf 0
         vm.expectRevert(PQExecutor.OneTimeUsed.selector);
-        pq.execute(address(w), address(sink), 2, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 2, "", FOREVER, 0, s, "");
     }
 
     function test_execute_revertBadSigs() public {
@@ -360,17 +373,17 @@ contract PQExecutorTest is Test {
         bytes32 d = _digest(w, address(sink), 1, "");
         PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 2, "", FOREVER, s, ""); // wrong message
+        pq.execute(address(w), address(sink), 2, "", FOREVER, 0, s, ""); // wrong message
         s = _two(d, 0, 0, 0, 1);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, ""); // same key twice
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, ""); // same key twice
         s = _two(d, 1, 0, 0, 0);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, ""); // descending
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, ""); // descending
         PQExecutor.Sig[] memory one = new PQExecutor.Sig[](1);
         one[0] = _wotsSig(0, 0, d);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, one, ""); // too few
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, one, ""); // too few
     }
 
     function test_execute_failureBurnsNothing() public {
@@ -379,8 +392,8 @@ contract PQExecutorTest is Test {
         PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
         s[1].signature[100] = bytes1(uint8(s[1].signature[100]) ^ 1);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
-        assertFalse(pq.isUsed(pq.getKeys(address(w))[0].id, 0));
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
+        assertFalse(pq.isUsed(keccak256(pq.getKeys(address(w))[0].publicKey), 0));
     }
 
     /// @dev The burn is the executor's: a verifier that always names index 5
@@ -392,9 +405,9 @@ contract PQExecutorTest is Test {
         Multisig w = _deployWith(k, 1, 0);
         PQExecutor.Sig[] memory s = new PQExecutor.Sig[](1);
         s[0] = PQExecutor.Sig(0, hex"01");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
         vm.expectRevert(PQExecutor.OneTimeUsed.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
     }
 
     // ───────── Freshness: deadline, epoch, grace (audit L-1, L-2, L-3) ─────────
@@ -402,13 +415,13 @@ contract PQExecutorTest is Test {
     function test_deadline_expiredBundleRefused() public {
         Multisig w = _deploy();
         uint48 deadline = uint48(block.timestamp + 1 hours);
-        bytes32 d = pq.getExecuteHash(address(w), address(sink), 1, "", 0, _epoch(w), deadline);
+        bytes32 d = pq.getExecuteHash(address(w), address(sink), 1, "", 0, _epoch(w), deadline, 0);
         PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
         vm.warp(block.timestamp + 1 hours + 1);
         vm.expectRevert(abi.encodeWithSelector(PQExecutor.Expired.selector, uint256(deadline)));
-        pq.execute(address(w), address(sink), 1, "", deadline, s, "");
+        pq.execute(address(w), address(sink), 1, "", deadline, 0, s, "");
         vm.warp(block.timestamp - 2);
-        pq.execute(address(w), address(sink), 1, "", deadline, s, "");
+        pq.execute(address(w), address(sink), 1, "", deadline, 0, s, "");
         assertEq(address(sink).balance, 1);
     }
 
@@ -423,34 +436,34 @@ contract PQExecutorTest is Test {
         pq.configure(_inputs(), 2, new address[](0), 0);
         assertEq(_nonce(w), 0);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
     }
 
     function test_epoch_reconfigureKillsQueuedEntries() public {
         Multisig w = _deployWith(_inputs(), 2, 1 days);
         uint32 e = _epoch(w);
         bytes32 d = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, _two(d, 0, 0, 1, 0), "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 0, 1, 0), "");
         vm.prank(address(w));
         pq.configure(_inputs(), 2, new address[](0), 0);
         vm.warp(block.timestamp + 1 days);
         vm.expectRevert(PQExecutor.StaleEpoch.selector);
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER);
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER, 0);
     }
 
     function test_grace_matureEntryExpires() public {
         Multisig w = _deployWith(_inputs(), 2, 1 days);
         uint32 e = _epoch(w);
         bytes32 d = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, _two(d, 0, 0, 1, 0), "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 0, 1, 0), "");
         uint256 eta = block.timestamp + 1 days;
         vm.expectRevert(abi.encodeWithSelector(PQExecutor.NotReady.selector, eta));
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER);
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER, 0);
         vm.warp(eta + pq.GRACE() + 1);
         vm.expectRevert(abi.encodeWithSelector(PQExecutor.Expired.selector, eta + pq.GRACE()));
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER);
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER, 0);
         vm.warp(eta + pq.GRACE());
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER);
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER, 0);
         assertEq(address(sink).balance, 1);
     }
 
@@ -458,7 +471,7 @@ contract PQExecutorTest is Test {
         Multisig w = _deployWith(_inputs(), 2, 1 days);
         uint32 e = _epoch(w);
         vm.expectRevert(PQExecutor.NotQueued.selector);
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER);
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER, 0);
     }
 
     // ───────── Stateless and mixed schemes ─────────
@@ -475,7 +488,7 @@ contract PQExecutorTest is Test {
             bytes32 d = _digest(w, address(sink), 1, "");
             PQExecutor.Sig[] memory s = new PQExecutor.Sig[](1);
             s[0] = _statelessSig(0, hex"aa", d);
-            pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+            pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
         }
         assertEq(address(sink).balance, 3);
     }
@@ -495,7 +508,7 @@ contract PQExecutorTest is Test {
         PQExecutor.Sig memory wsig = PQExecutor.Sig(aFirst ? 0 : 1, abi.encode(ws.leaf, ws.r, ws.chain, ws.path));
         PQExecutor.Sig memory ssig = _statelessSig(aFirst ? 1 : 0, hex"bb", d);
         (s[0], s[1]) = aFirst ? (wsig, ssig) : (ssig, wsig);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
         assertEq(address(sink).balance, 1);
     }
 
@@ -557,10 +570,10 @@ contract PQExecutorTest is Test {
         assertEq(pq.effectiveDelay(address(w)), 2 days);
         uint32 e = _epoch(w);
         bytes32 d = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, _two(d, 0, 0, 1, 0), "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 0, 1, 0), "");
         assertEq(pq.queued(address(w), d), block.timestamp + 2 days);
         vm.warp(block.timestamp + 2 days);
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER);
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER, 0);
         assertEq(address(sink).balance, 1);
     }
 
@@ -569,11 +582,11 @@ contract PQExecutorTest is Test {
     function test_timelock_walletCannotCancelWithoutSignatures() public {
         Multisig w = _deployWith(_inputs(), 2, 1 days);
         bytes32 d = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, _two(d, 0, 0, 1, 0), "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 0, 1, 0), "");
         PQExecutor.Sig[] memory none;
         vm.prank(address(w));
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.cancel(address(w), _one(d), none, "");
+        pq.cancel(address(w), _one(d), FOREVER, none, "");
     }
 
     // ───────── Batch cancels (audit H-1, L-4) ─────────
@@ -582,15 +595,16 @@ contract PQExecutorTest is Test {
         Multisig w = _deployWith(_inputs(), 2, 1 days);
         uint32 e = _epoch(w);
         bytes32 d0 = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, _two(d0, 0, 0, 1, 0), "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d0, 0, 0, 1, 0), "");
         bytes32 d1 = _digest(w, address(sink), 2, "");
-        pq.execute(address(w), address(sink), 2, "", FOREVER, _two(d1, 0, 1, 1, 1), "");
+        pq.execute(address(w), address(sink), 2, "", FOREVER, 0, _two(d1, 0, 1, 1, 1), "");
         vm.warp(block.timestamp + 1 days);
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER); // d0 is gone
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER, 0); // d0 is gone
 
         bytes32[] memory hs = new bytes32[](3);
         (hs[0], hs[1], hs[2]) = (d0, d1, keccak256("never queued"));
-        uint256 n = pq.cancel(address(w), hs, _two(pq.getCancelHash(address(w), hs, e), 1, 2, 2, 0), "");
+        uint256 n =
+            pq.cancel(address(w), hs, FOREVER, _two(pq.getCancelHash(address(w), hs, e, FOREVER), 1, 2, 2, 0), "");
         assertEq(n, 1);
         assertEq(pq.queued(address(w), d1), 0);
     }
@@ -601,9 +615,11 @@ contract PQExecutorTest is Test {
         Multisig w = _deployWith(_inputs(), 2, 1 days);
         uint32 e = _epoch(w);
         bytes32 h = keccak256("gone");
-        uint256 n = pq.cancel(address(w), _one(h), _two(pq.getCancelHash(address(w), _one(h), e), 0, 4, 1, 4), "");
+        uint256 n = pq.cancel(
+            address(w), _one(h), FOREVER, _two(pq.getCancelHash(address(w), _one(h), e, FOREVER), 0, 4, 1, 4), ""
+        );
         assertEq(n, 0);
-        assertTrue(pq.isUsed(pq.getKeys(address(w))[0].id, 4));
+        assertTrue(pq.isUsed(keccak256(pq.getKeys(address(w))[0].publicKey), 4));
     }
 
     /// @dev Audit H-1: many owner-queued wallet entries, one bundle.
@@ -617,7 +633,11 @@ contract PQExecutorTest is Test {
         list[5] = keccak256("not queued");
         list = _sorted(list);
         uint256 n = pq.cancelWallet(
-            address(w), list, _two(pq.getCancelWalletHash(address(w), list, _epoch(w)), 0, 0, 2, 0), ""
+            address(w),
+            list,
+            FOREVER,
+            _two(pq.getCancelWalletHash(address(w), list, _epoch(w), FOREVER), 0, 0, 2, 0),
+            ""
         );
         assertEq(n, 5);
         vm.warp(block.timestamp + 1 days);
@@ -652,7 +672,11 @@ contract PQExecutorTest is Test {
         w.execute(address(sink), 1, "", sig);
         // ...and what they queued before is cleared in one bundle.
         uint256 n = pq.cancelWallet(
-            address(w), pending, _two(pq.getCancelWalletHash(address(w), pending, _epoch(w)), 0, 1, 1, 1), ""
+            address(w),
+            pending,
+            FOREVER,
+            _two(pq.getCancelWalletHash(address(w), pending, _epoch(w), FOREVER), 0, 1, 1, 1),
+            ""
         );
         assertEq(n, 2);
     }
@@ -664,9 +688,15 @@ contract PQExecutorTest is Test {
         vm.expectRevert(PQExecutor.InvalidSig.selector);
         pq.lockWallet(address(w), _noHashes(), FOREVER, bad, "");
         pq.lockWallet(address(w), _noHashes(), FOREVER, _two(lh, 0, 0, 1, 0), "");
+        // The same bundle again is spent: a lock runs once.
         PQExecutor.Sig[] memory again = _two(pq.getLockHash(address(w), _noHashes(), _epoch(w), FOREVER), 0, 1, 1, 1);
-        vm.expectRevert(PQExecutor.AlreadyLocked.selector);
+        vm.expectRevert(PQExecutor.Spent.selector);
         pq.lockWallet(address(w), _noHashes(), FOREVER, again, "");
+        // A fresh bundle on a wallet already locked is refused as such.
+        PQExecutor.Sig[] memory fresh =
+            _two(pq.getLockHash(address(w), _noHashes(), _epoch(w), FOREVER - 1), 0, 2, 1, 2);
+        vm.expectRevert(PQExecutor.AlreadyLocked.selector);
+        pq.lockWallet(address(w), _noHashes(), FOREVER - 1, fresh, "");
     }
 
     // ───────── Hybrid ─────────
@@ -713,10 +743,10 @@ contract PQExecutorTest is Test {
         bytes memory e = _ecdsaSigs(d);
         PQExecutor.Sig[] memory none;
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, none, e);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, e);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, none, e);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, e);
         assertEq(address(sink).balance, 1);
     }
 
@@ -750,12 +780,12 @@ contract PQExecutorTest is Test {
             uint8(0)
         );
         vm.expectRevert(PQExecutor.InvalidSig.selector); // not yet approved
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, e);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, e);
         vm.prank(set[0]);
         pq.approveEcdsa(address(w), d, true);
         vm.prank(set[1]);
         pq.approveEcdsa(address(w), d, true);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, e);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, e);
         assertEq(address(sink).balance, 1);
     }
 
@@ -779,7 +809,7 @@ contract PQExecutorTest is Test {
         PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
         bytes memory e = abi.encodePacked(bytes32(uint256(uint160(sa))), bytes32(0), uint8(0));
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, e);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, e);
     }
 
     /// @dev F-3: lockWallet still works when the module is already a co-owner.
@@ -798,9 +828,15 @@ contract PQExecutorTest is Test {
         assertEq(o.length, 1);
         assertEq(o[0], address(pq));
         assertEq(w.threshold(), 1);
+        // The same bundle again is spent: a lock runs once.
         PQExecutor.Sig[] memory again = _two(pq.getLockHash(address(w), _noHashes(), _epoch(w), FOREVER), 0, 1, 1, 1);
-        vm.expectRevert(PQExecutor.AlreadyLocked.selector);
+        vm.expectRevert(PQExecutor.Spent.selector);
         pq.lockWallet(address(w), _noHashes(), FOREVER, again, "");
+        // A fresh bundle on a wallet already locked is refused as such.
+        PQExecutor.Sig[] memory fresh =
+            _two(pq.getLockHash(address(w), _noHashes(), _epoch(w), FOREVER - 1), 0, 2, 1, 2);
+        vm.expectRevert(PQExecutor.AlreadyLocked.selector);
+        pq.lockWallet(address(w), _noHashes(), FOREVER - 1, fresh, "");
     }
 
     /// @dev EIP-7702 accounts cannot be locked down: the EOA key stays in control.
@@ -845,14 +881,14 @@ contract PQExecutorTest is Test {
         (bytes32[] memory hashes,) = _ownerQueue(w, 2);
         bytes32[] memory dup = new bytes32[](2);
         (dup[0], dup[1]) = (hashes[0], hashes[0]);
-        PQExecutor.Sig[] memory s1 = _two(pq.getCancelWalletHash(address(w), dup, _epoch(w)), 0, 0, 1, 0);
+        PQExecutor.Sig[] memory s1 = _two(pq.getCancelWalletHash(address(w), dup, _epoch(w), FOREVER), 0, 0, 1, 0);
         vm.expectRevert(PQExecutor.InvalidConfig.selector);
-        pq.cancelWallet(address(w), dup, s1, "");
+        pq.cancelWallet(address(w), dup, FOREVER, s1, "");
         bytes32[] memory desc = _sorted(hashes);
         (desc[0], desc[1]) = (desc[1], desc[0]);
-        PQExecutor.Sig[] memory s2 = _two(pq.getCancelWalletHash(address(w), desc, _epoch(w)), 0, 1, 1, 1);
+        PQExecutor.Sig[] memory s2 = _two(pq.getCancelWalletHash(address(w), desc, _epoch(w), FOREVER), 0, 1, 1, 1);
         vm.expectRevert(PQExecutor.InvalidConfig.selector);
-        pq.cancelWallet(address(w), desc, s2, "");
+        pq.cancelWallet(address(w), desc, FOREVER, s2, "");
     }
 
     /// @dev Verifier review L-1: one public key behind two verifier copies is
@@ -910,11 +946,11 @@ contract PQExecutorTest is Test {
         vm.prank(address(w));
         w.setExecutor(address(0));
         bytes32 d = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, _two(d, 0, 1, 1, 1), "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 1, 1, 1), "");
         assertEq(address(sink).balance, 1);
         bytes memory fix = abi.encodeCall(Multisig.setExecutor, (address(pq)));
         d = _digest(w, address(w), 0, fix);
-        pq.execute(address(w), address(w), 0, fix, FOREVER, _two(d, 0, 2, 1, 2), "");
+        pq.execute(address(w), address(w), 0, fix, FOREVER, 0, _two(d, 0, 2, 1, 2), "");
         assertEq(w.executor(), address(pq));
     }
 
@@ -923,16 +959,16 @@ contract PQExecutorTest is Test {
         Multisig w = _deployWith(_inputs(), 2, 1 days);
         uint32 e = _epoch(w);
         uint48 deadline = uint48(block.timestamp + 1 hours);
-        bytes32 d = pq.getExecuteHash(address(w), address(sink), 1, "", 0, e, deadline);
-        pq.execute(address(w), address(sink), 1, "", deadline, _two(d, 0, 0, 1, 0), "");
+        bytes32 d = pq.getExecuteHash(address(w), address(sink), 1, "", 0, e, deadline, 0);
+        pq.execute(address(w), address(sink), 1, "", deadline, 0, _two(d, 0, 0, 1, 0), "");
         uint256 last = uint256(deadline) + 1 days;
         assertEq(pq.queuedUntil(address(w), d), last);
         assertEq(pq.queued(address(w), d), block.timestamp + 1 days);
         vm.warp(last + 1);
         vm.expectRevert(abi.encodeWithSelector(PQExecutor.Expired.selector, last));
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, deadline);
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, deadline, 0);
         vm.warp(last);
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, deadline);
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, deadline, 0);
         assertEq(address(sink).balance, 1);
     }
 
@@ -961,7 +997,7 @@ contract PQExecutorTest is Test {
         Multisig w = _deployWith(_inputs(), 2, 1 days);
         uint32 e = _epoch(w);
         bytes32 d = _digest(w, address(sink), 1, "");
-        pq.execute(address(w), address(sink), 1, "", FOREVER, _two(d, 0, 0, 1, 0), "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 0, 1, 0), "");
         vm.prank(address(w));
         pq.deconfigure();
         assertEq(pq.getKeys(address(w)).length, 0);
@@ -971,7 +1007,7 @@ contract PQExecutorTest is Test {
         assertEq(e2, e + 1);
         vm.warp(block.timestamp + 1 days);
         vm.expectRevert(PQExecutor.StaleEpoch.selector);
-        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER);
+        pq.executeQueued(address(w), address(sink), 1, "", 0, e, FOREVER, 0);
     }
 
     /// @dev L-9: a v = 0 slot needs the signer's approval of this digest; being
@@ -994,7 +1030,7 @@ contract PQExecutorTest is Test {
         bytes memory e = abi.encodePacked(bytes32(uint256(uint160(sa))), bytes32(0), uint8(0));
         vm.prank(sa);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, e);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, e);
     }
 
     /// @dev L-10: a verifier whose code changes stops verifying.
@@ -1004,7 +1040,7 @@ contract PQExecutorTest is Test {
         PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
         vm.etch(address(wots), address(new WotsXmssVerifierTwin()).code);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
     }
 
     /// @dev L-10 / L-11: delegated, silent and always-true verifiers are refused.
@@ -1062,8 +1098,8 @@ contract PQExecutorTest is Test {
         bytes memory high = abi.encodePacked(r, bytes32(n - uint256(sg)), v == 27 ? uint8(28) : uint8(27));
         PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, high);
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, abi.encodePacked(r, sg, v));
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, high);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, abi.encodePacked(r, sg, v));
         assertEq(address(sink).balance, 1);
     }
 
@@ -1074,9 +1110,9 @@ contract PQExecutorTest is Test {
         bytes32 a = _digest(w, address(sink), 1, "");
         assertTrue(a != v1.getExecuteHash(address(w), address(sink), 1, "", 0));
         assertTrue(a != w.getTransactionHash(address(sink), 1, "", 0));
-        bytes32 c = pq.getCancelHash(address(w), _one(a), 1);
+        bytes32 c = pq.getCancelHash(address(w), _one(a), 1, FOREVER);
         assertTrue(a != c);
-        assertTrue(c != pq.getCancelWalletHash(address(w), _one(a), 1));
+        assertTrue(c != pq.getCancelWalletHash(address(w), _one(a), 1, FOREVER));
         assertTrue(c != pq.getLockHash(address(w), _one(a), 1, FOREVER));
     }
 
@@ -1085,8 +1121,150 @@ contract PQExecutorTest is Test {
         bytes32 d = _digest(w, address(sink), 1, "");
         PQExecutor.Sig[] memory s = _two(d, 0, 0, 1, 0);
         uint256 g = gasleft();
-        pq.execute(address(w), address(sink), 1, "", FOREVER, s, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
         g -= gasleft();
         emit log_named_uint("PQExecutor execute, 2-of-3 WOTS (excl. calldata)", g);
+    }
+
+    // ───────── Second-round fixes (Mythos review) ─────────
+
+    function _statelessWallet(uint32 walletDelay) internal returns (Multisig w) {
+        PQExecutor.KeyInput[] memory k = new PQExecutor.KeyInput[](1);
+        k[0] = PQExecutor.KeyInput(address(stateless), hex"aa");
+        w = _deployWith(k, 1, walletDelay);
+    }
+
+    function _sig1(bytes32 d) internal pure returns (PQExecutor.Sig[] memory s) {
+        s = new PQExecutor.Sig[](1);
+        s[0] = _statelessSig(0, hex"aa", d);
+    }
+
+    /// The signed gas floor holds on immediate execution and on release.
+    function test_mythos_gasFloor() public {
+        Multisig w = _statelessWallet(0);
+        bytes32 d = pq.getExecuteHash(address(w), address(sink), 1, "", 0, _epoch(w), FOREVER, 1_000_000);
+        vm.expectRevert(PQExecutor.LowGas.selector);
+        pq.execute{gas: 400_000}(address(w), address(sink), 1, "", FOREVER, 1_000_000, _sig1(d), "");
+        pq.execute{gas: 2_000_000}(address(w), address(sink), 1, "", FOREVER, 1_000_000, _sig1(d), "");
+        assertEq(address(sink).balance, 1);
+
+        Multisig q = _statelessWallet(1 days);
+        uint32 e = _epoch(q);
+        bytes32 dq = pq.getExecuteHash(address(q), address(sink), 2, "", 0, e, FOREVER, 800_000);
+        pq.execute(address(q), address(sink), 2, "", FOREVER, 800_000, _sig1(dq), "");
+        vm.warp(block.timestamp + 1 days);
+        vm.expectRevert(PQExecutor.LowGas.selector);
+        pq.executeQueued{gas: 300_000}(address(q), address(sink), 2, "", 0, e, FOREVER, 800_000);
+        pq.executeQueued{gas: 2_000_000}(address(q), address(sink), 2, "", 0, e, FOREVER, 800_000);
+        assertEq(address(sink).balance, 3);
+    }
+
+    /// A cancel revokes a signed bundle nobody has submitted yet, and the
+    /// nonce is not stuck behind it.
+    function test_mythos_cancelRevokesUnsubmittedBundle() public {
+        Multisig w = _statelessWallet(0);
+        bytes32 d = _digest(w, address(sink), 1, "");
+        PQExecutor.Sig[] memory s = _sig1(d);
+        bytes32[] memory list = _one(d);
+        bytes32 c = pq.getCancelHash(address(w), list, _epoch(w), FOREVER);
+        vm.expectEmit(true, true, false, false, address(pq));
+        emit PQExecutor.Revoked(address(w), d);
+        assertEq(pq.cancel(address(w), list, FOREVER, _sig1(c), ""), 0);
+        assertTrue(pq.spent(address(w), d));
+        vm.expectRevert(PQExecutor.Spent.selector);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
+        // A different bundle at the same nonce still goes through.
+        bytes32 d2 = _digest(w, address(sink), 2, "");
+        pq.execute(address(w), address(sink), 2, "", FOREVER, 0, _sig1(d2), "");
+        assertEq(address(sink).balance, 2);
+    }
+
+    /// Cancels run once and expire.
+    function test_mythos_cancelOneShotAndDeadline() public {
+        Multisig w = _statelessWallet(1 days);
+        bytes32 d = _digest(w, address(sink), 1, "");
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _sig1(d), "");
+        bytes32[] memory list = _one(d);
+        uint48 soon = uint48(block.timestamp + 1 hours);
+        PQExecutor.Sig[] memory cs = _sig1(pq.getCancelHash(address(w), list, _epoch(w), soon));
+        vm.warp(block.timestamp + 2 hours);
+        vm.expectRevert(abi.encodeWithSelector(PQExecutor.Expired.selector, uint256(soon)));
+        pq.cancel(address(w), list, soon, cs, "");
+        uint48 later = uint48(block.timestamp + 1 hours);
+        cs = _sig1(pq.getCancelHash(address(w), list, _epoch(w), later));
+        assertEq(pq.cancel(address(w), list, later, cs, ""), 1);
+        vm.expectRevert(PQExecutor.Spent.selector);
+        pq.cancel(address(w), list, later, cs, "");
+        // The wallet-queue cancel is one-shot too.
+        bytes32[] memory none = _one(keccak256("nothing queued"));
+        PQExecutor.Sig[] memory ws = _sig1(pq.getCancelWalletHash(address(w), none, _epoch(w), later));
+        assertEq(pq.cancelWallet(address(w), none, later, ws, ""), 0);
+        vm.expectRevert(PQExecutor.Spent.selector);
+        pq.cancelWallet(address(w), none, later, ws, "");
+    }
+
+    /// Queued carries the whole entry.
+    function test_mythos_queuedEventCarriesEntry() public {
+        Multisig w = _statelessWallet(1 days);
+        uint32 e = _epoch(w);
+        bytes memory data = hex"c0ffee";
+        bytes32 d = pq.getExecuteHash(address(w), address(sink), 7, data, 0, e, FOREVER, 123_456);
+        vm.expectEmit(true, true, false, true, address(pq));
+        emit PQExecutor.Queued(address(w), d, block.timestamp + 1 days, address(sink), 7, data, 0, e, FOREVER, 123_456);
+        pq.execute(address(w), address(sink), 7, data, FOREVER, 123_456, _sig1(d), "");
+    }
+
+    /// Keys no verifier could accept are refused at configure.
+    function test_mythos_malformedKeysRefused() public {
+        address[] memory none = new address[](0);
+        PQExecutor.KeyInput[] memory k = new PQExecutor.KeyInput[](1);
+        k[0] = PQExecutor.KeyInput(address(wots), abi.encode(bytes32(uint256(1)), bytes32(uint256(2)), uint256(33)));
+        vm.expectRevert(PQExecutor.InvalidConfig.selector);
+        pq.configure(k, 1, none, 0); // height above the verifier's maximum
+        k[0] = PQExecutor.KeyInput(address(wots), hex"00112233");
+        vm.expectRevert(PQExecutor.InvalidConfig.selector);
+        pq.configure(k, 1, none, 0); // wrong length
+        SlhDsaSha2_128sVerifier slh = new SlhDsaSha2_128sVerifier();
+        k[0] = PQExecutor.KeyInput(address(slh), new bytes(31));
+        vm.expectRevert(PQExecutor.InvalidConfig.selector);
+        pq.configure(k, 1, none, 0);
+        k[0] = PQExecutor.KeyInput(address(slh), new bytes(32));
+        pq.configure(k, 1, none, 0); // a well-formed key is accepted
+    }
+
+    /// One-time indexes burn per public key, whatever verifier copy names it.
+    function test_mythos_burnSharedAcrossVerifierCopies() public {
+        WotsXmssVerifierTwin twin = new WotsXmssVerifierTwin();
+        PQExecutor.KeyInput[] memory a = new PQExecutor.KeyInput[](1);
+        a[0] = inputs[0];
+        Multisig wa = _deployWith(a, 1, 0);
+        PQExecutor.KeyInput[] memory b = new PQExecutor.KeyInput[](1);
+        b[0] = PQExecutor.KeyInput(address(twin), inputs[0].publicKey);
+        Multisig wb = _deployWith(b, 1, 0);
+        PQExecutor.Sig[] memory s = new PQExecutor.Sig[](1);
+        s[0] = _wotsSig(0, 0, _digest(wa, address(sink), 1, ""));
+        pq.execute(address(wa), address(sink), 1, "", FOREVER, 0, s, "");
+        assertTrue(pq.isUsed(keccak256(inputs[0].publicKey), 0));
+        s[0] = _wotsSig(0, 0, _digest(wb, address(sink), 1, ""));
+        vm.expectRevert(PQExecutor.OneTimeUsed.selector);
+        pq.execute(address(wb), address(sink), 1, "", FOREVER, 0, s, "");
+    }
+
+    /// The lock reads the wallet back and refuses a result that is not locked.
+    function test_mythos_lockChecksResult() public {
+        Multisig w = _deploy();
+        vm.mockCall(address(w), abi.encodeWithSignature("threshold()"), abi.encode(uint16(2)));
+        bytes32 lh = pq.getLockHash(address(w), _noHashes(), _epoch(w), FOREVER);
+        vm.expectRevert(PQExecutor.LockFailed.selector);
+        pq.lockWallet(address(w), _noHashes(), FOREVER, _two(lh, 0, 0, 1, 0), "");
+    }
+
+    /// The SLH-DSA verifier checks SHA-256 at deploy.
+    function test_mythos_slhVerifierChecksSha256() public {
+        SlhDsaSha2_128sVerifier slh = new SlhDsaSha2_128sVerifier();
+        assertTrue(slh.validKey(new bytes(32)));
+        assertFalse(slh.validKey(new bytes(33)));
+        assertTrue(wots.validKey(inputs[0].publicKey));
+        assertFalse(wots.validKey(new bytes(95)));
     }
 }

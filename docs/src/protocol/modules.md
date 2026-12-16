@@ -174,10 +174,10 @@ move funds alone.
 ```solidity
 configure(KeyInput[] keys, uint16 threshold, address[] ecdsaSigners, uint16 ecdsaThreshold)  // by the wallet
 deconfigure()                                                                // by the wallet, on uninstall
-execute(address multisig, address target, uint256 value, bytes data, uint48 deadline, Sig[] sigs, bytes ecdsa)
-executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline)
-cancel(address multisig, bytes32[] hashes, Sig[] sigs, bytes ecdsa)          // module queue, many per bundle
-cancelWallet(address multisig, bytes32[] txHashes, Sig[] sigs, bytes ecdsa)  // wallet queue, strictly ascending
+execute(address multisig, address target, uint256 value, bytes data, uint48 deadline, uint64 minGas, Sig[] sigs, bytes ecdsa)
+executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline, uint64 minGas)
+cancel(address multisig, bytes32[] hashes, uint48 deadline, Sig[] sigs, bytes ecdsa)          // module queue, and revokes unsubmitted bundles
+cancelWallet(address multisig, bytes32[] txHashes, uint48 deadline, Sig[] sigs, bytes ecdsa)  // wallet queue, strictly ascending
 lockWallet(address multisig, bytes32[] txHashes, uint48 deadline, Sig[] sigs, bytes ecdsa)  // immediate lockdown + cancels
 lockSelf(bytes32[] txHashes)                                                 // the same, called by the wallet
 approveWallet(address multisig, bytes32 hash, bool ok, uint48 deadline, Sig[] sigs, bytes ecdsa)  // ERC-1271 when locked
@@ -221,6 +221,10 @@ anything for a stateless key.
   EIP-7702 delegated account, and must answer an empty probe with `(false, 0)`.
   Its code hash is pinned and re-checked on every use, so a verifier whose
   code changes stops verifying. Use immutable, non-proxy verifiers.
+- **well-formed keys.** The verifier's `validKey` must accept each public key,
+  so a key no signature could match is refused at configure rather than found
+  after a lockdown. One-time indexes burn per public key (`isUsed` takes
+  `keccak256(publicKey)`), whichever verifier copy names it.
 
 ### How it fits the wallet
 
@@ -228,14 +232,28 @@ anything for a stateless key.
   queue time. There is no separate module delay to fall out of step with it.
   A matured entry can be released until the earlier of `GRACE` (14 days) and
   its signed deadline plus the delay, and then expires (`queuedUntil`).
+  `Queued` carries the whole entry, so the logs alone show what will run and
+  anyone can release it. Releases are permissionless, so a queued key
+  rotation takes effect whenever anyone releases it: release rotations
+  yourselves, with nothing else outstanding.
+- **Gas floor.** Every execute signs `minGas`: whoever submits or releases it
+  must give the call at least that much, so a target that swallows a failing
+  inner call cannot be starved into a partial effect. The app signs 0 for a
+  plain transfer and the vault's own estimate, with headroom, for a call.
 - **Freshness.** Every digest carries the wallet's `epoch`, which `configure`
   and `deconfigure` bump. Rotating keys or thresholds, or uninstalling, kills
-  every outstanding signature and queued entry made under the old set. Execute,
-  lock and wallet-approval bundles also carry a signed `deadline`.
+  every outstanding signature and queued entry made under the old set. Every
+  bundle carries a signed `deadline`.
 - **Brakes.** `cancel` (the module's queue) and `cancelWallet` (the wallet's own
   queue) are immediate at threshold. Each takes a list of entries, and skips
   entries already gone. Both always verify and burn, so a late cancel never
-  leaves published signatures on unburned leaves.
+  leaves published signatures on unburned leaves. `cancel` also **revokes**
+  every listed digest that is not queued: a bundle signed but not yet
+  submitted can then never run. Cancels and locks are one-shot (`spent`), so a
+  leaked bundle cannot be replayed later.
+- **Authority from install.** The post-quantum threshold outranks the ECDSA
+  owners from the moment the module is installed: with no delay it can cancel
+  what they queue and remove them all. Choose the threshold with that in mind.
 - **Lockdown.** `lockWallet` makes the module the wallet's sole owner
   immediately, at threshold.
   - It reads the live owner list and removes every other owner, including when

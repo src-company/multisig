@@ -70,7 +70,7 @@ vm.runInContext(`
 `, Object.assign(sandbox, { STORE }));
 const NEEDED = ['pqTestnet', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS',
   'pqPendingSlot', 'pqPendingKey', 'pqAdoptPending', 'pqDeployContext', 'renderCreatePQ', 'deployGasEstimate',
-  'fmtDelay', 'fmtEta', 'pqStatusNow', 'PQ_EXECUTOR_BY_CHAIN', 'pqLockedVault', 'pqSigLabel', 'pqLastTxLine', 'pqVerifiedCached', 'PQ_VERIFY_CACHE', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr'];
+  'fmtDelay', 'fmtEta', 'pqStatusNow', 'PQ_GRACE', 'PQ_EXECUTOR_BY_CHAIN', 'pqLockedVault', 'pqSigLabel', 'pqLastTxLine', 'pqVerifiedCached', 'PQ_VERIFY_CACHE', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr'];
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + NEEDED.map(n => `globalThis.${n} = ${n};`).join('\n'), sandbox);
 const { PQExec, ethers } = sandbox;
 
@@ -409,4 +409,27 @@ test('signature verification is cached on the digest, signatures and key set', (
   sandbox.pqVerifiedCached(row, '0xd1', { ...state, keys: [{ id: '0x02' }] }, DEP);
   assert.strictEqual(calls, 3, 'a key rotation re-verifies');
   sandbox.PQExec.verifiedSignatures = real;
+});
+
+test('an unsubmitted execute can be revoked, and a released window lapses on the clock', () => {
+  vm.runInContext(`you = ${JSON.stringify(OWNERS[0])}; NOW_AT = 1900000000;`, sandbox);
+  const myPk = '0x' + '01'.repeat(32);
+  STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: myPk, secretKey: '0x00' });
+  const state = { threshold: 2, nonce: 0, epoch: 1, ecdsaThreshold: 0, delay: 60,
+    keys: [{ verifier: DEP.verifiers.slhdsa, id: '0x' + '11'.repeat(32), publicKey: myPk }], ecdsaSigners: [] };
+  const row = { kind: 'execute', target: A(0xdead), value: '1', call_data: '0x' };
+  const proposals = [
+    { row, digest: '0x' + 'aa'.repeat(32), status: 'open', ver: { pq: [{ keyIndex: 0 }], ecdsa: [] }, bundle: { ready: false, needPQ: 1, needECDSA: 0 } },
+    { row, digest: '0x' + 'bb'.repeat(32), status: 'queued', eta: 1899999000, until: 1899999500, ver: { pq: [], ecdsa: [] }, bundle: { ready: true } },
+    { row, digest: '0x' + 'cc'.repeat(32), status: 'revoked', ver: { pq: [], ecdsa: [] }, bundle: { ready: false } },
+  ];
+  sandbox.S.pq = { [key]: { loading: false, dep: DEP, rows: [], op: { state, proposals } } };
+  sandbox.S.pqShowOlder = true;
+  const html = sandbox.renderPQ(vault({ executor: DEP.executor, loadedOwners: [DEP.executor] }), false);
+  sandbox.S.pqShowOlder = false;
+  assert.match(html, /doPQCancelEntry\(0\)">PROPOSE REVOKE/);
+  assert.match(html, /LAPSED \(PAST ITS WINDOW\)/, 'past its signed window, a queued entry lapses');
+  assert.doesNotMatch(html, /doPQRelease\(1\)/);
+  assert.match(html, /REVOKED/);
+  delete STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])];
 });

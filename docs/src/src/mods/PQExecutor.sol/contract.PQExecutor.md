@@ -11,12 +11,17 @@ applies it instead: `execute` queues for the wallet's own `delay()`, read
 at queue time. A matured entry may be released until the EARLIER of
 eta + GRACE and its signed deadline + that delay, then expires — so the
 signed deadline bounds release as well as submission.
-AUTHORITY. Until the wallet is locked down, its ECDSA owners keep their
-full authority — after the wallet delay they can reconfigure or remove this
-module. The post-quantum guarantee is complete only once the module is the
-wallet's sole owner. `lockWallet` (threshold-signed) and `lockSelf` (called
-by the wallet) do that IMMEDIATELY, and cancel the listed entries of the
-wallet's own queue in the same transaction.
+AUTHORITY. From the moment it is installed, this module's threshold
+OUTRANKS the wallet's ECDSA owners: with no delay it can cancel anything
+they queue (`cancelWallet`) and remove them all (`lockWallet`). Choose the
+post-quantum threshold with that in mind. Until the wallet is locked down
+the owners can still act through their own timelock — reconfigure or
+remove this module — and on a wallet with NO delay they act instantly and
+can outrun a lock, so the post-quantum guarantee is complete only once the
+module is the wallet's sole owner. `lockWallet` (threshold-signed) and
+`lockSelf` (called by the wallet) do that immediately, cancel the listed
+entries of the wallet's own queue in the same transaction, and read the
+result back.
 THE WALLET QUEUE IS THE SHARP EDGE. The wallet's `executeQueued` checks no
 owners and never expires, so an entry the ECDSA owners queued and that
 survives lockdown still runs: `setExecutor`, `addOwner` or `delegateCall`
@@ -34,11 +39,16 @@ changes on a locked wallet should still be one batch of
 BRAKES, immediate at threshold: `cancel` (this module's queue) and
 `cancelWallet` (the wallet's own queue), each over a LIST of entries in one
 bundle; entries already gone are skipped, so one late entry cannot sink the
-rest, and the bundle always verifies and burns.
+rest, and the bundle always verifies and burns. `cancel` also REVOKES any
+listed digest that is not queued — an execute bundle signed but not yet
+submitted, or any other unused bundle of this wallet — so it can never
+authorise. Cancels and locks are one-shot and carry a signed deadline.
 FRESHNESS. Every digest carries the wallet's `epoch`, which `configure`
 and `deconfigure` bump: rotating keys or thresholds kills all outstanding
-signatures and queued entries signed under the old set. Execute, lock and
-wallet-approval bundles carry a signed `deadline`.
+signatures and queued entries signed under the old set. Every bundle
+carries a signed `deadline`. Releases are permissionless, so a queued key
+rotation takes effect when ANYONE releases it, within its window: release
+rotations yourselves, with nothing else outstanding.
 HYBRID MODE (`ecdsaThreshold != 0`): every action also needs that many
 ECDSA signatures from a module-held signer set over the same digest, so an
 attacker must break both elliptic curves and the post-quantum code. A
@@ -130,7 +140,7 @@ address constant SENTINEL = address(1)
 
 ```solidity
 bytes32 constant EXECUTE_TYPEHASH = keccak256(
-    "PQExecute(address multisig,address target,uint256 value,bytes data,uint32 nonce,uint32 epoch,uint48 deadline)"
+    "PQExecute(address multisig,address target,uint256 value,bytes data,uint32 nonce,uint32 epoch,uint48 deadline,uint64 minGas)"
 )
 ```
 
@@ -138,7 +148,8 @@ bytes32 constant EXECUTE_TYPEHASH = keccak256(
 ### CANCEL_TYPEHASH
 
 ```solidity
-bytes32 constant CANCEL_TYPEHASH = keccak256("PQCancel(address multisig,bytes32[] hashes,uint32 epoch)")
+bytes32 constant CANCEL_TYPEHASH =
+    keccak256("PQCancel(address multisig,bytes32[] hashes,uint32 epoch,uint48 deadline)")
 ```
 
 
@@ -146,7 +157,7 @@ bytes32 constant CANCEL_TYPEHASH = keccak256("PQCancel(address multisig,bytes32[
 
 ```solidity
 bytes32 constant CANCEL_WALLET_TYPEHASH =
-    keccak256("PQCancelWallet(address multisig,bytes32[] txHashes,uint32 epoch)")
+    keccak256("PQCancelWallet(address multisig,bytes32[] txHashes,uint32 epoch,uint48 deadline)")
 ```
 
 
@@ -191,9 +202,22 @@ mapping(address multisig => mapping(bytes32 hash => uint256 entry)) internal _qu
 
 
 ### _used
+One-time indexes burned, keyed by keccak256(publicKey) alone, so a
+key re-registered under another verifier address shares its bitmap.
+
 
 ```solidity
-mapping(bytes32 keyId => mapping(uint256 word => uint256 bits)) internal _used
+mapping(bytes32 burnKey => mapping(uint256 word => uint256 bits)) internal _used
+```
+
+
+### spent
+Digests that can never authorise again: one-shot bundles (cancels
+and locks) once used, and any bundle a cancel revoked before it ran.
+
+
+```solidity
+mapping(address multisig => mapping(bytes32 digest => bool)) public spent
 ```
 
 
@@ -275,6 +299,17 @@ well-formed (false, 0) — evidence it implements IPQVerifier at all.
 function _checkVerifier(address verifier) internal view;
 ```
 
+### _checkKey
+
+The verifier must call the key well-formed: a key no signature
+could verify against would otherwise count toward the threshold and
+could brick a locked wallet.
+
+
+```solidity
+function _checkKey(address verifier, bytes calldata publicKey) internal view;
+```
+
 ### _setEcdsa
 
 
@@ -294,9 +329,13 @@ function _clearEcdsa() internal;
 Verifies `threshold` post-quantum signatures (and, in hybrid mode,
 `ecdsaThreshold` ECDSA signatures in `ecdsa`) over the execute digest at
 the wallet's module nonce and epoch, then executes through the executor
-bypass — or, when the wallet has a delay, queues for it. Signed calls
-should propagate failures: a target that swallows a failing inner call
-can be released with too little gas for that call to succeed.
+bypass — or, when the wallet has a delay, queues for it. `minGas` is
+signed: whoever submits or releases must supply at least that much gas
+for the call, so a target that swallows a failing inner call cannot be
+starved into a partial effect. 0 sets no floor.
+A bundle whose call reverts reverts whole: nothing is consumed, and it
+stays submittable until its deadline. Keep deadlines short, or revoke it
+with `cancel`.
 
 
 ```solidity
@@ -306,6 +345,7 @@ function execute(
     uint256 value,
     bytes calldata data,
     uint48 deadline,
+    uint64 minGas,
     Sig[] calldata sigs,
     bytes calldata ecdsa
 ) public;
@@ -317,9 +357,25 @@ Consumes the nonce and returns the digest it signs.
 
 
 ```solidity
-function _useExecuteHash(address multisig, address target, uint256 value, bytes32 dataHash, uint48 deadline)
-    internal
-    returns (bytes32);
+function _useExecuteHash(
+    address multisig,
+    address target,
+    uint256 value,
+    bytes32 dataHash,
+    uint48 deadline,
+    uint64 minGas
+) internal returns (bytes32);
+```
+
+### _gasFloor
+
+Enough gas left that `minGas` reaches the target through the two
+calls in between (each keeps back 1/64 under EIP-150), with headroom
+for the wallet's own bookkeeping.
+
+
+```solidity
+function _gasFloor(uint64 minGas) internal view;
 ```
 
 ### _useNonce
@@ -339,7 +395,34 @@ function _dispatch(
     uint256 value,
     bytes calldata data,
     bytes32 hash,
-    uint48 deadline
+    uint48 deadline,
+    uint64 minGas
+) internal;
+```
+
+### _enqueue
+
+Queues `hash`, releasable from eta until the earlier of GRACE
+after it and the signed deadline plus the delay.
+
+
+```solidity
+function _enqueue(address multisig, bytes32 hash, uint256 delay, uint48 deadline) internal returns (uint256 eta);
+```
+
+### _emitQueued
+
+
+```solidity
+function _emitQueued(
+    address multisig,
+    bytes32 hash,
+    uint256 eta,
+    address target,
+    uint256 value,
+    bytes calldata data,
+    uint48 deadline,
+    uint64 minGas
 ) internal;
 ```
 
@@ -361,21 +444,29 @@ function executeQueued(
     bytes calldata data,
     uint32 nonce,
     uint32 epoch,
-    uint48 deadline
+    uint48 deadline,
+    uint64 minGas
 ) public;
 ```
 
 ### cancel
 
-Cancels entries in this module's queue, immediately, at threshold.
-Always verifies (and burns); entries already released or cancelled are
-skipped. Returns how many were cancelled.
+Cancels entries in this module's queue, immediately, at threshold,
+and REVOKES every listed digest that is not queued: a signed execute
+bundle nobody has submitted yet, or any other unused bundle of this
+wallet, can then never authorise. One-shot, with a signed deadline, so
+a leaked cancel cannot be replayed later as a veto. Returns how many
+queued entries were cancelled.
 
 
 ```solidity
-function cancel(address multisig, bytes32[] calldata hashes, Sig[] calldata sigs, bytes calldata ecdsa)
-    public
-    returns (uint256 cancelled);
+function cancel(
+    address multisig,
+    bytes32[] calldata hashes,
+    uint48 deadline,
+    Sig[] calldata sigs,
+    bytes calldata ecdsa
+) public returns (uint256 cancelled);
 ```
 
 ### cancelWallet
@@ -390,9 +481,13 @@ bumps its nonce once).
 
 
 ```solidity
-function cancelWallet(address multisig, bytes32[] calldata txHashes, Sig[] calldata sigs, bytes calldata ecdsa)
-    public
-    returns (uint256 cancelled);
+function cancelWallet(
+    address multisig,
+    bytes32[] calldata txHashes,
+    uint48 deadline,
+    Sig[] calldata sigs,
+    bytes calldata ecdsa
+) public returns (uint256 cancelled);
 ```
 
 ### _queueCancels
@@ -416,7 +511,7 @@ listed entry still in the wallet's own queue is cancelled — in one
 transaction, so the ECDSA path cannot act again and nothing it queued
 can follow. It moves no funds, and anything that does still waits out
 the wallet's timelock. Does not consume the execute nonce; a published
-lock bundle stays valid only until its deadline (or a configure).
+lock bundle runs once, and only until its deadline (or a configure).
 
 
 ```solidity
@@ -454,6 +549,20 @@ keep control) and a wallet already in that state.
 
 ```solidity
 function _lock(address multisig, bytes32[] calldata txHashes) internal;
+```
+
+### _checkLocked
+
+Reads the wallet back after the lock batch: this module the only
+listed owner at threshold 1, and none of the listed entries still
+queued. Catches a wallet whose fallback swallowed a call. It cannot see
+an owner planted off-list, or a queue entry with no Queued event, by an
+earlier wallet delegateCall: a lock certifies only wallets that never
+ran untrusted delegateCall code.
+
+
+```solidity
+function _checkLocked(address multisig, bytes32[] calldata txHashes) internal view;
 ```
 
 ### approveWallet
@@ -498,10 +607,9 @@ function _isDelegated(address a) internal view returns (bool);
 
 Hybrid mode, for ECDSA signers that cannot sign — smart accounts:
 approve a digest on chain, then occupy a v = 0 slot in any bundle
-carrying it. Approvals are per wallet and per digest. Execute and
-wallet-approval digests bind a nonce and lock digests a deadline; the
-two cancel digests bind only the list and epoch, so an approval of one
-lasts the epoch (harmless: a cancelled entry can never be queued again).
+carrying it. Approvals are per wallet and per digest; every digest binds
+a deadline, and execute and wallet-approval digests a nonce too, while
+cancels and locks are one-shot.
 
 
 ```solidity
@@ -555,7 +663,8 @@ function getExecuteHash(
     bytes calldata data,
     uint32 nonce,
     uint32 epoch,
-    uint48 deadline
+    uint48 deadline,
+    uint64 minGas
 ) public view returns (bytes32);
 ```
 
@@ -570,7 +679,8 @@ function _executeHash(
     bytes32 dataHash,
     uint32 nonce,
     uint32 epoch,
-    uint48 deadline
+    uint48 deadline,
+    uint64 minGas
 ) internal view returns (bytes32);
 ```
 
@@ -578,14 +688,17 @@ function _executeHash(
 
 
 ```solidity
-function getCancelHash(address multisig, bytes32[] calldata hashes, uint32 epoch) public view returns (bytes32);
+function getCancelHash(address multisig, bytes32[] calldata hashes, uint32 epoch, uint48 deadline)
+    public
+    view
+    returns (bytes32);
 ```
 
 ### getCancelWalletHash
 
 
 ```solidity
-function getCancelWalletHash(address multisig, bytes32[] calldata txHashes, uint32 epoch)
+function getCancelWalletHash(address multisig, bytes32[] calldata txHashes, uint32 epoch, uint48 deadline)
     public
     view
     returns (bytes32);
@@ -657,10 +770,12 @@ function getEcdsaSigners(address multisig) public view returns (address[] memory
 Whether a stateful key's one-time index has been burned on THIS
 chain. A false answer does NOT make an index safe to sign with —
 signatures that never reached the chain are invisible here.
+`burnKey` is keccak256(publicKey): the bitmap is shared by every
+verifier the same key bytes are registered under.
 
 
 ```solidity
-function isUsed(bytes32 id, uint256 index) public view returns (bool);
+function isUsed(bytes32 burnKey, uint256 index) public view returns (bool);
 ```
 
 ### keyId
@@ -683,6 +798,47 @@ published post-quantum signatures behind on unburned one-time indexes.
 
 ```solidity
 function _authorize(address multisig, bytes32 hash, Sig[] calldata sigs, bytes calldata ecdsa) internal;
+```
+
+### _cancelDigest
+
+The one-shot digests at the wallet's current epoch.
+
+
+```solidity
+function _cancelDigest(address multisig, bytes32[] calldata hashes, uint48 deadline)
+    internal
+    view
+    returns (bytes32);
+```
+
+### _cancelWalletDigest
+
+
+```solidity
+function _cancelWalletDigest(address multisig, bytes32[] calldata txHashes, uint48 deadline)
+    internal
+    view
+    returns (bytes32);
+```
+
+### _lockDigest
+
+
+```solidity
+function _lockDigest(address multisig, bytes32[] calldata txHashes, uint48 deadline)
+    internal
+    view
+    returns (bytes32);
+```
+
+### _authorizeOnce
+
+Authorises a one-shot bundle and marks it spent.
+
+
+```solidity
+function _authorizeOnce(address multisig, bytes32 hash, Sig[] calldata sigs, bytes calldata ecdsa) internal;
 ```
 
 ### _verifyEcdsa
@@ -721,7 +877,7 @@ function _check(Key storage k, bytes calldata signature, bytes32 hash) internal;
 
 
 ```solidity
-function _burn(bytes32 id, uint256 index) internal;
+function _burn(bytes32 burnKey, uint256 index) internal;
 ```
 
 ## Events
@@ -744,9 +900,29 @@ event Executed(address indexed multisig, bytes32 indexed hash, uint32 nonce);
 ```
 
 ### Queued
+Carries the whole entry, so owners and monitors can see from logs
+alone what will run on the wallet, and anyone can release it.
+
 
 ```solidity
-event Queued(address indexed multisig, bytes32 indexed hash, uint256 eta);
+event Queued(
+    address indexed multisig,
+    bytes32 indexed hash,
+    uint256 eta,
+    address target,
+    uint256 value,
+    bytes data,
+    uint32 nonce,
+    uint32 epoch,
+    uint48 deadline,
+    uint64 minGas
+);
+```
+
+### Revoked
+
+```solidity
+event Revoked(address indexed multisig, bytes32 indexed hash);
 ```
 
 ### Cancelled
@@ -838,6 +1014,24 @@ error Delegated();
 
 ```solidity
 error NotConfigured();
+```
+
+### Spent
+
+```solidity
+error Spent();
+```
+
+### LowGas
+
+```solidity
+error LowGas();
+```
+
+### LockFailed
+
+```solidity
+error LockFailed();
 ```
 
 ## Structs

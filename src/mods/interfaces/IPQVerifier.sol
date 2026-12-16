@@ -16,11 +16,17 @@ pragma solidity ^0.8.34;
 /// - `digest` is the executor's 32-byte EIP-712 digest. How a scheme maps it
 ///   to its own message encoding is the verifier's business and is documented
 ///   in its header.
+/// - `validKey` says whether a public key is well-formed for this scheme, so
+///   a key no signature could ever verify against is refused at configure
+///   rather than discovered after a lockdown. It proves nothing about who
+///   holds the matching secret.
 interface IPQVerifier {
     function verify(bytes calldata publicKey, bytes32 digest, bytes calldata signature)
         external
         view
         returns (bool ok, uint256 oneTime);
+
+    function validKey(bytes calldata publicKey) external view returns (bool);
 }
 
 /// @dev The `oneTime` value a stateless verifier returns.

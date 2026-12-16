@@ -36,6 +36,20 @@ contract SlhDsaSha2_128sVerifier is IPQVerifier {
     uint256 public constant PUBLIC_KEY_BYTES = 32;
     uint256 public constant SIGNATURE_BYTES = 7856;
 
+    /// @dev Refuses to deploy where SHA-256 is not the real precompile: on a
+    /// chain where a call to 0x02 succeeds but returns nothing, every hash
+    /// would be a no-op and any signature would verify. The assembly checks
+    /// each call's return length too; this known answer also covers the
+    /// builtin `sha256` used for the message hash.
+    constructor() {
+        require(sha256("abc") == 0xba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad);
+    }
+
+    /// @inheritdoc IPQVerifier
+    function validKey(bytes calldata publicKey) external pure returns (bool) {
+        return publicKey.length == PUBLIC_KEY_BYTES;
+    }
+
     /// @inheritdoc IPQVerifier
     function verify(bytes calldata publicKey, bytes32 digest, bytes calldata signature)
         external
@@ -108,7 +122,10 @@ contract SlhDsaSha2_128sVerifier is IPQVerifier {
             // Tweakable hash: SHA-256 of buf[0:len] with ADRSc set, into out.
             function th(buf, adrs, len, out) {
                 mstore(add(buf, 54), shr(80, adrs))
+                // Two statements, not one `and(...)`: Yul evaluates arguments
+                // right to left, so returndatasize() would be read first.
                 if iszero(staticcall(gas(), 2, buf, len, out, 0x20)) { revert(0, 0) }
+                if iszero(eq(returndatasize(), 0x20)) { revert(0, 0) }
             }
             // One Merkle step: the node at buf+86 is joined with the sibling
             // at `sib` in the order `index` dictates (FIPS 205 Alg. 11 / 17).
@@ -132,6 +149,7 @@ contract SlhDsaSha2_128sVerifier is IPQVerifier {
                 mstore(add(p, 32), inner)
                 mstore(add(p, 64), 0)
                 if iszero(staticcall(gas(), 2, p, 68, p, 0x20)) { revert(0, 0) }
+                if iszero(eq(returndatasize(), 0x20)) { revert(0, 0) }
                 let dg := mload(p)
                 // digest = md (21 bytes) ‖ idx_tree (7 bytes) ‖ idx_leaf (2 bytes)
                 idxTree := and(shr(32, dg), 0x3fffffffffffff) // mod 2^54

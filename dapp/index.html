@@ -11565,16 +11565,26 @@ async function pqLoadOperating(v, dep) {
   await Promise.all(proposals.map(async p => {
     const r = p.row;
     if (Number(r.epoch) !== state.epoch) { p.status = 'stale'; return; }
+    // A digest the module has marked spent can never authorise again: a
+    // one-shot bundle already used, or one a cancel revoked.
+    const spent = await x.spent(v.address, p.digest);
     if (r.kind === 'execute') {
       p.eta = Number(await x.queued(v.address, p.digest));
-      if (p.eta) p.status = now < p.eta ? 'queued' : now <= p.eta + PQ_GRACE ? 'ready' : 'lapsed';
+      if (p.eta) {
+        p.until = Number(await x.queuedUntil(v.address, p.digest));
+        p.status = now < p.eta ? 'queued' : now <= p.until ? 'ready' : 'lapsed';
+      }
       else if (Number(r.nonce) < state.nonce) p.status = 'closed';
+      else if (spent) p.status = 'revoked';
       else if (Number(r.deadline) < now) p.status = 'expired';
+    } else if (spent) {
+      p.status = 'closed';
+    } else if (Number(r.deadline) < now) {
+      p.status = 'expired';
     } else if (r.kind === 'lock') {
-      // A lock carries no nonce: it is done once the executor is the sole owner.
+      // Done once the executor is the sole owner.
       const owners = await ms.getOwners();
       if (owners.length === 1 && owners[0].toLowerCase() === String(dep.executor).toLowerCase()) p.status = 'closed';
-      else if (Number(r.deadline) < now) p.status = 'expired';
     } else {
       const reader = r.kind === 'cancel' ? (h => x.queued(v.address, h)) : (h => ms.queued(h));
       const live = await Promise.all((r.hashes || []).map(reader));
@@ -11616,9 +11626,8 @@ async function pqSignAndPost(w, v, dep, st, row, proposalId, description) {
   let id = proposalId;
   if (!id) {
     const fields = { kind: row.kind, epoch: Number(row.epoch) };
-    if (row.kind === 'execute') Object.assign(fields, { nonce: Number(row.nonce), deadline: Number(row.deadline), target: row.target, value: String(row.value), call_data: row.call_data });
-    if (row.kind === 'lock') Object.assign(fields, { deadline: Number(row.deadline), hashes: row.hashes });
-    if (row.kind === 'cancel' || row.kind === 'cancelWallet') fields.hashes = row.hashes;
+    if (row.kind === 'execute') Object.assign(fields, { nonce: Number(row.nonce), deadline: Number(row.deadline), min_gas: Number(row.min_gas || 0), target: row.target, value: String(row.value), call_data: row.call_data });
+    if (row.kind === 'lock' || row.kind === 'cancel' || row.kind === 'cancelWallet') Object.assign(fields, { deadline: Number(row.deadline), hashes: row.hashes });
     id = (await post('pq-proposal', { wallet_id: v.dbId, ...fields, description: description || null, signature: { kind: 'pq', key_index: keyIndex, signature: pqSig } })).id;
   } else {
     await post('pq-signature', { proposal_id: id, signature: { kind: 'pq', key_index: keyIndex, signature: pqSig } });
@@ -11637,6 +11646,19 @@ function pqContext() {
   return v && st && st.op && dep ? { v, st, dep } : null;
 }
 
+// The gas floor an execute signs: whoever submits or releases it must give the
+// call at least this much, so a target that swallows a failing inner call
+// cannot be starved into a partial effect. A plain transfer needs none. For a
+// call, the vault's own estimate with headroom; 300k if the node will not
+// estimate (the call may only succeed later, after the timelock).
+async function pqMinGas(vault, target, value, data) {
+  if (!data || data === '0x') return 0;
+  try {
+    const est = await provider.estimateGas({ from: vault, to: target, value, data });
+    return Math.min(16000000, Math.ceil(Number(est) * 1.25) + 20000);
+  } catch (e) { return 300000; }
+}
+
 async function prodPQNew() {
   const w = requireSigner(); if (!w) return;
   const c = pqContext(); if (!c || !requireVaultRecord(c.v)) return;
@@ -11648,8 +11670,9 @@ async function prodPQNew() {
   const data = String(f.data || '').trim() || '0x';
   if (!/^0x([0-9a-fA-F]{2})*$/.test(data) || calldataTooBig(data)) { flash('INVALID CALLDATA'); return; }
   const s = c.st.op.state;
+  const minGas = await pqMinGas(c.v.address, target, value, data);
   const row = { kind: 'execute', epoch: s.epoch, nonce: s.nonce, deadline: Math.floor(Date.now() / 1000) + PQ_DEADLINE,
-    target: target.toLowerCase(), value: value.toString(), call_data: data.toLowerCase() };
+    min_gas: minGas, target: target.toLowerCase(), value: value.toString(), call_data: data.toLowerCase() };
   try {
     if (await pqSignAndPost(w, c.v, c.dep, c.st, row, null, f.description)) { S.pqNew = {}; flash('PROPOSED'); }
   } catch (e) { console.error(e); flash(e.shortMessage || e.message || 'FAILED'); }
@@ -11718,7 +11741,7 @@ async function prodPQCancel(kind, hashes) {
   if (!hashes || !hashes.length) return;
   // The vault-queue list must be strictly ascending (the contract checks it).
   const list = kind === 'cancelWallet' ? window.PQExec.ascending(hashes) : hashes.map(h => String(h).toLowerCase());
-  const row = { kind, epoch: c.st.op.state.epoch, hashes: list };
+  const row = { kind, epoch: c.st.op.state.epoch, deadline: Math.floor(Date.now() / 1000) + PQ_DEADLINE, hashes: list };
   try { if (await pqSignAndPost(w, c.v, c.dep, c.st, row, null, kind === 'cancel' ? 'CANCEL QUEUED' : 'CANCEL PENDING VAULT ENTRIES')) flash('CANCEL PROPOSED — SUBMIT IT ONCE SIGNED'); }
   catch (e) { console.error(e); flash(e.shortMessage || e.message || 'FAILED'); }
   await pqRefresh(c.v);
@@ -11738,11 +11761,13 @@ async function prodPQLock() {
 }
 const doPQLock = guardSubmit(prodPQLock);
 
-const PQ_STATUS = { open: 'COLLECTING SIGNATURES', queued: 'IN TIMELOCK', ready: 'READY TO RELEASE', lapsed: 'LAPSED (PAST GRACE)', closed: 'DONE', stale: 'STALE (KEYS CHANGED)', expired: 'EXPIRED' };
+const PQ_STATUS = { open: 'COLLECTING SIGNATURES', queued: 'IN TIMELOCK', ready: 'READY TO RELEASE', lapsed: 'LAPSED (PAST ITS WINDOW)', closed: 'DONE', stale: 'STALE (KEYS CHANGED)', expired: 'EXPIRED', revoked: 'REVOKED' };
 
 // A queued entry matures on the clock, not on a reload: read its status with
 // the current time so RELEASE appears the moment the timelock ends.
 function pqStatusNow(p, now) {
+  const until = p.until || (p.eta ? p.eta + PQ_GRACE : 0);
+  if ((p.status === 'queued' || p.status === 'ready') && until && now > until) return 'lapsed';
   if (p.status === 'queued' && p.eta && now >= p.eta) return 'ready';
   return p.status;
 }
@@ -11817,6 +11842,8 @@ function renderPQOperating(v, st, dep, locked) {
       actions += `<button class="btn btn-fill btn-w" onclick="doPQRelease(${i})">RELEASE</button>`;
     }
     if ((status === 'queued' || status === 'ready') && myIdx >= 0) actions += `<button class="btn btn-outline btn-w" onclick="doPQCancelEntry(${i})">PROPOSE CANCEL</button>`;
+    // Not submitted yet: a cancel revokes the signed bundle so it can never run.
+    if (status === 'open' && r.kind === 'execute' && myIdx >= 0) actions += `<button class="btn btn-outline btn-w" onclick="doPQCancelEntry(${i})">PROPOSE REVOKE</button>`;
     return `<div class="tx"><div class="row"><span>${what}</span><span>${PQ_STATUS[status] || esc(status)}</span></div>
       <div class="row"><span>${esc(r.description || '')}</span><span>${counts}</span></div>
       ${need || clock ? `<div class="row"><span></span><span>${clock || need}</span></div>` : ''}${actions}</div>`;

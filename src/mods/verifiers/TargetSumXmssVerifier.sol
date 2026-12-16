@@ -94,6 +94,11 @@ contract TargetSumXmssVerifier is IPQVerifier {
     uint256 internal constant SIG_FIXED = 0x880;
     uint256 internal constant PATH_OFFSET = 0x860;
 
+    /// @dev 96 bytes: seed, root, and a tree height of at most MAX_HEIGHT.
+    function validKey(bytes calldata publicKey) external pure returns (bool) {
+        return publicKey.length == 96 && uint256(bytes32(publicKey[64:96])) <= MAX_HEIGHT;
+    }
+
     function verify(bytes calldata publicKey, bytes32 digest, bytes calldata signature)
         external
         pure
