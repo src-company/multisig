@@ -67,8 +67,11 @@ interface IMultisigView {
 /// RECOVERY. Every call into the wallet carries a v = 0 slot naming this module,
 /// so as sole owner at threshold 1 it can still act through the wallet's owner
 /// path if the executor is ever changed away (through the wallet's timelock when
-/// that is non-zero). Move a locked wallet to a new module with one batch of
-/// [newModule.configure(...), setExecutor(newModule)].
+/// that is non-zero). It follows that changing the executor does NOT revoke this
+/// module's keys. To migrate a locked wallet, hand ownership over and disarm
+/// this module in the same batch: add the new owner, `setExecutor(newModule)`,
+/// remove this module as owner, and call `deconfigure()` here last. A wallet that
+/// leaves this module armed can still be moved by the old keys.
 ///
 /// BRAKES, immediate at threshold. `cancel` (this module's queue) and
 /// `cancelWallet` (the wallet's queue) each take a LIST of entries and skip ones
@@ -144,6 +147,7 @@ contract PQExecutor {
     error Spent();
     error LowGas();
     error LockFailed();
+    error StillLocked();
 
     /// @dev One signer's key: the verifier for its scheme, its encoded public
     /// key, and the verifier's code hash when configured. `id` =
@@ -255,7 +259,11 @@ contract PQExecutor {
     /// thresholds — and bumps the epoch, so nothing signed or queued under it
     /// can run if the module is installed again. For a wallet uninstalling
     /// the module; re-install as one batch of [configure(...), setExecutor].
+    /// Refused while the caller is locked to this module (it is the executor and
+    /// the sole owner): with no keys nobody could ever act for it again. Change
+    /// the executor first, in the same batch.
     function deconfigure() public {
+        require(!_lockedToThis(msg.sender), StillLocked());
         _clearEcdsa();
         delete _keys[msg.sender];
         Config storage c = configs[msg.sender];
@@ -265,6 +273,17 @@ contract PQExecutor {
         c.epoch = epoch;
         emit Configured(msg.sender, 0, 0, epoch);
         emit HybridConfigured(msg.sender, 0, 0);
+    }
+
+    /// @dev Whether `wallet` has this module as executor and as its only owner.
+    /// Tolerates callers that are not wallets: anything unreadable is not locked.
+    function _lockedToThis(address wallet) internal view returns (bool) {
+        (bool ok, bytes memory ret) = wallet.staticcall(abi.encodeWithSignature("executor()"));
+        if (!ok || ret.length != 32 || bytes32(ret) != bytes32(uint256(uint160(address(this))))) return false;
+        (ok, ret) = wallet.staticcall(abi.encodeCall(IMultisigView.getOwners, ()));
+        if (!ok || ret.length != 96) return false;
+        (,, bytes32 owner) = abi.decode(ret, (uint256, uint256, bytes32));
+        return owner == bytes32(uint256(uint160(address(this))));
     }
 
     function _setKeys(KeyInput[] calldata keys, uint16 threshold) internal {
@@ -387,11 +406,16 @@ contract PQExecutor {
         return _executeHash(multisig, target, value, dataHash, n, c.epoch, deadline, minGas);
     }
 
-    /// @dev Enough gas left that `minGas` reaches the target through the two
-    /// calls in between (each keeps back 1/64 under EIP-150), with headroom
-    /// for the wallet's own bookkeeping.
-    function _gasFloor(uint64 minGas) internal view {
-        if (minGas != 0) require(gasleft() >= uint256(minGas) + uint256(minGas) / 16 + 60_000, LowGas());
+    /// @dev Enough gas left that `minGas` reaches the target through the calls
+    /// in between (wallet proxy, implementation, target; each keeps back 1/64
+    /// under EIP-150), with headroom for the wallet's bookkeeping and for
+    /// copying, hashing and expanding memory for `size` bytes of calldata at
+    /// each of them.
+    function _gasFloor(uint64 minGas, uint256 size) internal view {
+        if (minGas == 0) return;
+        uint256 w = size / 32 + 1;
+        uint256 g = minGas;
+        require(gasleft() >= g + g / 12 + 80_000 + 64 * w + w * w / 64, LowGas());
     }
 
     function _useNonce(address multisig) internal returns (uint32 n) {
@@ -412,7 +436,7 @@ contract PQExecutor {
         uint256 delay = effectiveDelay(multisig);
         if (delay == 0) {
             uint32 n = configs[multisig].nonce - 1; // read before the call: it may nest another execute
-            _gasFloor(minGas);
+            _gasFloor(minGas, data.length);
             _walletExec(multisig, target, value, data);
             emit Executed(multisig, hash, n);
         } else {
@@ -470,7 +494,7 @@ contract PQExecutor {
         require(block.timestamp >= eta, NotReady(eta));
         require(block.timestamp <= last, Expired(last));
         delete _queue[multisig][hash];
-        _gasFloor(minGas);
+        _gasFloor(minGas, data.length);
         _walletExec(multisig, target, value, data);
         emit Executed(multisig, hash, nonce);
     }
@@ -866,8 +890,9 @@ contract PQExecutor {
     /// @dev `threshold` 65-byte signatures (r, s, v), strictly ascending by
     /// signer, low-s only. v = 0 names a signer by address in the first word;
     /// it counts only if that signer has approved this exact digest with
-    /// `approveEcdsa` — so any number of smart accounts can take part, and a
-    /// contract signer that forwards arbitrary calls gains nothing.
+    /// `approveEcdsa`, so any number of smart accounts can take part. A signer
+    /// contract that forwards arbitrary calls (a multicall, say) can be made to
+    /// approve by anyone, which gives its slot away: never register one.
     /// Hash-only wallets must pass empty `ecdsa`.
     function _verifyEcdsa(address multisig, bytes32 hash, uint256 threshold, bytes calldata ecdsa) internal view {
         require(ecdsa.length == threshold * 65, InvalidSig());

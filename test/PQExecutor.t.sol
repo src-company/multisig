@@ -1269,4 +1269,88 @@ contract PQExecutorTest is Test {
         assertTrue(wots.validKey(inputs[0].publicKey));
         assertFalse(wots.validKey(new bytes(95)));
     }
+
+    // ───────── Pre-deploy review ─────────
+
+    function _lockStateless(Multisig w) internal {
+        bytes32 lh = pq.getLockHash(address(w), _noHashes(), _epoch(w), FOREVER);
+        pq.lockWallet(address(w), _noHashes(), FOREVER, _sig1(lh), "");
+    }
+
+    function test_review2_deconfigureRefusedWhileLocked() public {
+        Multisig w = _statelessWallet(0);
+        _lockStateless(w);
+        bytes memory off = abi.encodeCall(PQExecutor.deconfigure, ());
+        bytes32 d = _digest(w, address(pq), 0, off);
+        PQExecutor.Sig[] memory s = _sig1(d);
+        vm.expectRevert();
+        pq.execute(address(w), address(pq), 0, off, FOREVER, 0, s, "");
+        assertEq(pq.getKeys(address(w)).length, 1, "keys survive");
+        vm.prank(address(w));
+        vm.expectRevert(PQExecutor.StillLocked.selector);
+        pq.deconfigure();
+    }
+
+    /// The documented migration: hand over, then disarm. The old keys are dead.
+    function test_review2_migrationDisarmsOldKeys() public {
+        Multisig w = _statelessWallet(0);
+        _lockStateless(w);
+        address next = address(0xBEEF01);
+        address[] memory t = new address[](4);
+        uint256[] memory v = new uint256[](4);
+        bytes[] memory c = new bytes[](4);
+        (t[0], t[1], t[2], t[3]) = (address(w), address(w), address(w), address(pq));
+        c[0] = abi.encodeCall(Multisig.addOwner, (next));
+        c[1] = abi.encodeCall(Multisig.removeOwner, (next, address(pq)));
+        c[2] = abi.encodeCall(Multisig.setExecutor, (next));
+        c[3] = abi.encodeCall(PQExecutor.deconfigure, ());
+        bytes memory data = abi.encodeCall(Multisig.batch, (t, v, c));
+        bytes32 d = _digest(w, address(w), 0, data);
+        pq.execute(address(w), address(w), 0, data, FOREVER, 0, _sig1(d), "");
+        assertEq(w.executor(), next);
+        bytes32 steal = _digest(w, address(sink), 1, "");
+        PQExecutor.Sig[] memory old = _sig1(steal);
+        vm.expectRevert(PQExecutor.InvalidSig.selector);
+        pq.execute(address(w), address(sink), 1, "", FOREVER, 0, old, "");
+    }
+
+    /// The target receives at least the signed gas, whatever the calldata size,
+    /// at the lowest outer gas the floor lets through.
+    function test_review2_gasFloorHoldsForLargeCalldata() public {
+        GasProbe probe = new GasProbe();
+        uint256[4] memory sizes = [uint256(100), 32_000, 64_000, 100_000];
+        for (uint256 i; i < 4; ++i) {
+            _checkFloor(probe, sizes[i]);
+        }
+    }
+
+    function _checkFloor(GasProbe probe, uint256 size) internal {
+        Multisig w = _statelessWallet(0);
+        bytes memory data = new bytes(size);
+        bytes32 d = pq.getExecuteHash(address(w), address(probe), 0, data, 0, _epoch(w), FOREVER, 200_000);
+        bytes memory call_ =
+            abi.encodeCall(PQExecutor.execute, (address(w), address(probe), 0, data, FOREVER, 200_000, _sig1(d), ""));
+        uint256 lo = 100_000;
+        uint256 hi = 15_000_000;
+        while (hi - lo > 2_000) {
+            uint256 mid = (lo + hi) / 2;
+            uint256 snap = vm.snapshotState();
+            (bool ok,) = address(pq).call{gas: mid}(call_);
+            vm.revertToState(snap);
+            if (ok) hi = mid;
+            else lo = mid;
+        }
+        (bool done,) = address(pq).call{gas: hi}(call_);
+        assertTrue(done);
+        assertGe(probe.seen(), 200_000, "target got less than the signed floor");
+    }
+}
+
+contract GasProbe {
+    uint256 public seen;
+
+    fallback() external payable {
+        uint256 g = gasleft();
+        seen = g;
+    }
 }
