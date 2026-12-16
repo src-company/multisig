@@ -653,6 +653,7 @@ contract PQExecutorTest is Test {
     function test_lockWallet_immediate() public {
         Multisig w = _deployWith(_inputs(), 2, 7 days);
         (bytes32[] memory pending,) = _ownerQueue(w, 2);
+        _sorted(pending); // the wallet-queue list must be strictly ascending
         pq.lockWallet(
             address(w),
             _noHashes(),

@@ -33,6 +33,9 @@ interface ICreateX {
 /// Env:
 ///   DEPLOYER      — the address the salts are bound to (default: --sender)
 ///   SALT_EXECUTOR — the mined vanity salt for PQExecutor (default: labelled)
+///   EXECUTOR_ADDRESS — an executor already deployed another way (e.g. through
+///                   a tokenized vanity address): reused after its code is
+///                   checked against this build, and not deployed here
 ///   ALLOW_MAINNET — set true to deploy outside the testnet allowlist
 contract DeployPQ is Script {
     ICreateX constant CREATEX = ICreateX(0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed);
@@ -55,27 +58,36 @@ contract DeployPQ is Script {
         checkChain(block.chainid, vm.envOr("ALLOW_MAINNET", false));
         require(address(CREATEX).code.length != 0, NoCreateX());
         address deployer = vm.envOr("DEPLOYER", msg.sender);
-        bytes32 executorSalt = vm.envOr("SALT_EXECUTOR", labelSalt(deployer, "PQExecutor v1"));
+        bytes32 executorSalt = vm.envOr("SALT_EXECUTOR", labelSalt(deployer, "PQExecutor v2"));
 
+        address preExecutor = vm.envOr("EXECUTOR_ADDRESS", address(0));
         vm.startBroadcast(deployer);
-        d.executor = _deploy(deployer, executorSalt, type(PQExecutor).creationCode, type(PQExecutor).runtimeCode, true);
+        if (preExecutor != address(0)) {
+            require(
+                keccak256(preExecutor.code) == keccak256(type(PQExecutor).runtimeCode), StaleDeployment(preExecutor)
+            );
+            d.executor = preExecutor;
+        } else {
+            d.executor =
+                _deploy(deployer, executorSalt, type(PQExecutor).creationCode, type(PQExecutor).runtimeCode, true);
+        }
         d.wots = _deploy(
             deployer,
-            labelSalt(deployer, "WotsXmssVerifier v1"),
+            labelSalt(deployer, "WotsXmssVerifier v2"),
             type(WotsXmssVerifier).creationCode,
             type(WotsXmssVerifier).runtimeCode,
             false
         );
         d.slhDsa = _deploy(
             deployer,
-            labelSalt(deployer, "SlhDsaSha2_128sVerifier v1"),
+            labelSalt(deployer, "SlhDsaSha2_128sVerifier v2"),
             type(SlhDsaSha2_128sVerifier).creationCode,
             type(SlhDsaSha2_128sVerifier).runtimeCode,
             false
         );
         d.targetSum = _deploy(
             deployer,
-            labelSalt(deployer, "TargetSumXmssVerifier v1"),
+            labelSalt(deployer, "TargetSumXmssVerifier v2"),
             type(TargetSumXmssVerifier).creationCode,
             type(TargetSumXmssVerifier).runtimeCode,
             false

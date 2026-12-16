@@ -47,7 +47,22 @@ contract DeployPQTest is Test {
             assertFalse(ok);
             assertEq(idx, 0);
         }
-        assertEq(d.wots, script.predict(DEPLOYER, script.labelSalt(DEPLOYER, "WotsXmssVerifier v1")));
+        assertEq(d.wots, script.predict(DEPLOYER, script.labelSalt(DEPLOYER, "WotsXmssVerifier v2")));
+    }
+
+    /// @dev An executor deployed some other way (a tokenized vanity address) is
+    /// reused when its code is this build, and refused otherwise.
+    function test_deploy_reusesPreDeployedExecutor() public {
+        address pre = address(0xE0E0);
+        vm.etch(pre, type(PQExecutor).runtimeCode);
+        vm.setEnv("EXECUTOR_ADDRESS", vm.toString(pre));
+        DeployPQ.Deployment memory d = _run();
+        assertEq(d.executor, pre);
+        assertGt(d.slhDsa.code.length, 0);
+        vm.etch(pre, hex"6001");
+        vm.expectRevert(abi.encodeWithSelector(DeployPQ.StaleDeployment.selector, pre));
+        script.run();
+        vm.setEnv("EXECUTOR_ADDRESS", "0x0000000000000000000000000000000000000000");
     }
 
     function test_deploy_idempotent() public {

@@ -19,91 +19,91 @@ interface IMultisigView {
     function getOwners() external view returns (address[] memory);
 }
 
-/// @dev Executor module authorizing wallet execution with
-/// post-quantum signatures through pluggable verifier contracts. Each key
-/// names an IPQVerifier and its public key bytes, so one wallet can mix
-/// schemes — stateless SLH-DSA (FIPS 205), stateful WOTS/XMSS and target-sum
-/// XMSS — and new schemes need no change here.
+/// @title PQExecutor
+/// @notice Executor module that authorizes a Multisig wallet's actions with
+/// post-quantum signatures, checked by pluggable verifier contracts. Each key
+/// names an `IPQVerifier` and its public key bytes, so one wallet can mix
+/// schemes (stateless SLH-DSA, stateful WOTS/XMSS, target-sum XMSS) and new
+/// schemes need no change here. A singleton: one deployment serves every
+/// wallet, keyed by `msg.sender` for configuration. No owner, no upgrade.
 ///
-/// TIMELOCK. The executor bypasses the wallet's timelock, so this module
-/// applies it instead: `execute` queues for the wallet's own `delay()`, read
-/// at queue time. A matured entry may be released until the EARLIER of
-/// eta + GRACE and its signed deadline + that delay, then expires — so the
-/// signed deadline bounds release as well as submission.
+/// @dev TIMELOCK. The executor role bypasses the wallet's own timelock, so this
+/// module applies it: `execute` queues for the wallet's `delay()`, read at
+/// queue time. A matured entry is releasable by anyone until the EARLIER of
+/// eta + GRACE and its signed deadline + that delay. `Queued` carries the whole
+/// entry, so the logs alone show what will run.
 ///
-/// AUTHORITY. From the moment it is installed, this module's threshold
-/// OUTRANKS the wallet's ECDSA owners: with no delay it can cancel anything
-/// they queue (`cancelWallet`) and remove them all (`lockWallet`). Choose the
-/// post-quantum threshold with that in mind. Until the wallet is locked down
-/// the owners can still act through their own timelock — reconfigure or
-/// remove this module — and on a wallet with NO delay they act instantly and
-/// can outrun a lock, so the post-quantum guarantee is complete only once the
-/// module is the wallet's sole owner. `lockWallet` (threshold-signed) and
-/// `lockSelf` (called by the wallet) do that immediately, cancel the listed
-/// entries of the wallet's own queue in the same transaction, and read the
-/// result back.
+/// GAS FLOOR. Every execute signs `minGas`, which the submitter or releaser
+/// must supply, so a target that swallows a failing inner call cannot be
+/// starved into a partial effect. 0 sets no floor.
 ///
-/// THE WALLET QUEUE IS THE SHARP EDGE. The wallet's `executeQueued` checks no
-/// owners and never expires, so an entry the ECDSA owners queued and that
-/// survives lockdown still runs: `setExecutor`, `addOwner` or `delegateCall`
-/// there can take over or freeze a locked wallet. List every pending entry
-/// when locking (rebuild them from the wallet's Queued events), and lock
-/// BEFORE a break rather than during one — a flood of entries can outrun
-/// `cancelWallet`, whose list must be strictly ascending and is bounded by
-/// the per-transaction gas cap.
+/// FRESHNESS. Every digest carries the wallet's `epoch`, which `configure` and
+/// `deconfigure` bump, and a signed `deadline`. Rotating keys or thresholds, or
+/// uninstalling, kills outstanding signatures and queued entries made under the
+/// old set. Releases are permissionless, so a queued key rotation takes effect
+/// when anyone releases it: release rotations yourselves, with nothing else
+/// outstanding.
 ///
-/// RECOVERY PATH. Every call into the wallet carries a v = 0 slot naming this
-/// module, so once it is the sole owner (threshold 1) it can still act through
-/// the wallet's own owner path if the wallet's executor is ever changed away
-/// from it — through the wallet's timelock when that is non-zero. Executor
-/// changes on a locked wallet should still be one batch of
+/// AUTHORITY. From install, this module's threshold OUTRANKS the wallet's ECDSA
+/// owners: with no delay it can cancel anything they queue (`cancelWallet`) and
+/// remove them all (`lockWallet`). Choose the threshold with that in mind. Until
+/// the wallet is locked down its owners keep acting through their own timelock,
+/// and on a wallet with NO delay they act instantly and can outrun a lock. The
+/// post-quantum guarantee is complete only once this module is the wallet's sole
+/// owner at threshold 1.
+///
+/// LOCKDOWN. `lockWallet` (threshold-signed) and `lockSelf` (called by the
+/// wallet) make this module the sole owner, cancel the listed entries of the
+/// wallet's own queue in the same transaction, and read the wallet back
+/// (`LockFailed` if it is not locked). That queue is the sharp edge: the wallet's
+/// `executeQueued` checks no owners and never expires, so an entry that survives
+/// lockdown (`setExecutor`, `addOwner`, `delegateCall`) can take over or freeze
+/// the wallet. List every pending entry (rebuild them from the wallet's `Queued`
+/// events) and lock BEFORE a break, not during one. Lists must be strictly
+/// ascending, and a bundle is bounded by the per-transaction gas cap. State
+/// planted off-list by an earlier wallet `delegateCall` cannot be seen on chain:
+/// a lock certifies only wallets that never ran untrusted delegatecall code.
+///
+/// RECOVERY. Every call into the wallet carries a v = 0 slot naming this module,
+/// so as sole owner at threshold 1 it can still act through the wallet's owner
+/// path if the executor is ever changed away (through the wallet's timelock when
+/// that is non-zero). Move a locked wallet to a new module with one batch of
 /// [newModule.configure(...), setExecutor(newModule)].
 ///
-/// BRAKES, immediate at threshold: `cancel` (this module's queue) and
-/// `cancelWallet` (the wallet's own queue), each over a LIST of entries in one
-/// bundle; entries already gone are skipped, so one late entry cannot sink the
-/// rest, and the bundle always verifies and burns. `cancel` also REVOKES any
-/// listed digest that is not queued — an execute bundle signed but not yet
-/// submitted, or any other unused bundle of this wallet — so it can never
-/// authorise. Cancels and locks are one-shot and carry a signed deadline.
+/// BRAKES, immediate at threshold. `cancel` (this module's queue) and
+/// `cancelWallet` (the wallet's queue) each take a LIST of entries and skip ones
+/// already gone, so one late entry cannot sink the rest. `cancel` also REVOKES
+/// every listed digest that is not queued (a signed bundle nobody has submitted
+/// yet), so it can never authorize. Cancels and locks are one-shot (`spent`) and
+/// carry a signed deadline. A bundle whose call reverts reverts whole and stays
+/// submittable until its deadline: keep deadlines short, or revoke it.
 ///
-/// FRESHNESS. Every digest carries the wallet's `epoch`, which `configure`
-/// and `deconfigure` bump: rotating keys or thresholds kills all outstanding
-/// signatures and queued entries signed under the old set. Every bundle
-/// carries a signed `deadline`. Releases are permissionless, so a queued key
-/// rotation takes effect when ANYONE releases it, within its window: release
-/// rotations yourselves, with nothing else outstanding.
-///
-/// HYBRID MODE (`ecdsaThreshold != 0`): every action also needs that many
-/// ECDSA signatures from a module-held signer set over the same digest, so an
-/// attacker must break both elliptic curves and the post-quantum code. A
-/// signer that cannot sign (a smart account) approves the exact digest with
-/// `approveEcdsa`; nothing else stands in for a signature.
-///
-/// STATEFUL keys: the verifier returns the one-time index a signature used and
-/// this module burns it, per key, per chain, per deployment. Signers must
-/// still never release two signatures on one index, and must keep ONE counter
-/// per key across all chains, verifiers and modules (see dapp/hashsig.js).
-/// STATELESS keys burn nothing.
+/// HYBRID MODE (`ecdsaThreshold != 0`). Every action also needs that many ECDSA
+/// signatures from a module-held signer set over the same digest, so an attacker
+/// must break both schemes. A signer that cannot sign (a smart account) approves
+/// the exact digest with `approveEcdsa`; nothing else stands in for a signature.
 ///
 /// VERIFIERS. A verifier has full authority over the keys that name it.
-/// `configure` refuses EIP-7702 delegated verifiers, probes each one for a
-/// well-formed answer, and pins its code hash, which every use re-checks — so
-/// a verifier whose code changes stops verifying rather than changing what it
-/// accepts. Use immutable, non-proxy verifiers.
+/// `configure` refuses EIP-7702 delegated verifiers, probes each for a
+/// well-formed answer, requires `validKey`, and pins the code hash, which every
+/// use re-checks, so a verifier whose code changes stops verifying. Use
+/// immutable, non-proxy verifiers.
+///
+/// ONE-TIME KEYS. A stateful verifier returns the one-time index a signature
+/// used, and this module burns it per public key (`keccak256(publicKey)`, shared
+/// by every verifier that names it) on this chain and deployment. Signers must
+/// still never sign twice on one index, and must keep ONE counter per key across
+/// all chains, verifiers and modules (see dapp/hashsig.js). Stateless keys burn
+/// nothing.
 ///
 /// LIMITS. At most MAX_THRESHOLD post-quantum signatures per bundle (sized for
-/// the bundled verifiers; a costlier scheme needs a lower threshold), and
-/// lockdown removes owners in one batch, so very large owner sets cannot be
-/// locked in one transaction. A locked wallet has no ERC-1271 owner key:
-/// `approveWallet` (threshold-signed) approves a hash in the wallet's own
-/// `approve` registry instead.
+/// the bundled verifiers), and lockdown removes owners in one batch, so very
+/// large owner sets cannot be locked in one transaction. Signature sizes are
+/// verifier-specific (WOTS/XMSS 2,272 + 32 * height bytes, SLH-DSA-SHA2-128s
+/// 7,856), and a transaction must stay under the ~128 KB public mempools relay.
+/// A locked wallet has no ERC-1271 owner key: `approveWallet` approves a hash in
+/// the wallet's own `approve` registry instead.
 ///
-/// Bundle size: signatures are verifier-specific — WOTS/XMSS 2,272 + 32·height
-/// bytes, SLH-DSA-SHA2-128s 7,856 — and the whole transaction must stay under
-/// the ~128 KB public mempools relay, so size thresholds to the schemes used.
-///
-/// Singleton — one deployment serves all multisigs, keyed by msg.sender.
 /// The constructor refuses a `0x1111`-marked (guard) address.
 contract PQExecutor {
     event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 epoch);
