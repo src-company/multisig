@@ -8371,18 +8371,18 @@ function renderCreatePQ(c){
   const n = NETS[c.net];
   if(!n) return '';
   const pqIdx = NETS.findIndex(x => PQ_EXECUTOR_BY_CHAIN[x.id]);
-  // Off Sepolia: one quiet line saying where the option lives, and a way there.
+  // On a chain without PQExecutor: one quiet line saying where the option lives, and a way there.
   if(!PQ_EXECUTOR_BY_CHAIN[n.id]) {
     if(pqIdx < 0) return '';
     return `<div class="pq-card pq-off"><div class="pq-head">
-      <span class="lbl" style="margin:0">QUANTUM-SAFE <span class="pq-chip">${esc(NETS[pqIdx].name.toUpperCase())} ONLY</span></span>
+      <span class="lbl" style="margin:0">QUANTUM-SAFE <span class="pq-chip">ETHEREUM + SEPOLIA</span></span>
       <button class="link-btn" onclick="S.cf.net=${pqIdx};S.cf.netPicked=true;S.cf.clone=[];render()">USE ${esc(NETS[pqIdx].name.toUpperCase())} &rarr;</button>
     </div></div>`;
   }
   const you = getYou();
   const pending = you ? pqPendingKey(n.id, you) : null;
   const head = `<div class="pq-head">
-      <span class="lbl" style="margin:0">QUANTUM-SAFE <span class="pq-chip">${esc(n.name.toUpperCase())} ONLY</span> <span class="pq-chip">EXPERIMENTAL</span></span>
+      <span class="lbl" style="margin:0">QUANTUM-SAFE <span class="pq-chip">EXPERIMENTAL</span></span>
       <button class="btn ${c.pq?"btn-fill":"btn-outline"} btn-sm" aria-pressed="${!!c.pq}" onclick="S.cf.pq=!S.cf.pq;if(S.cf.pq){S.cf.clone=[];S.cf.fastPath=false}render()">${c.pq?"ENABLED":"ENABLE"}</button>
     </div>
     <div class="pq-desc">Hash-based signing (SLH-DSA, FIPS 205) through PQExecutor, in hybrid mode: every action needs the owners' post-quantum keys and their wallets.</div>`;
@@ -11214,7 +11214,7 @@ const PQ_SCRIPTS = ['./hashsig.js', './slhdsa.min.js', './pqexecutor.js'];
 // PQExecutor's address per chain, for routing the screens without loading
 // pqexecutor.js first. It must equal PQExec.DEPLOYMENTS (a test pins the two);
 // everything that signs or submits still goes through PQExec.deployment().
-const PQ_EXECUTOR_BY_CHAIN = { 1: '0x00000000007760c588f58732769806da7de8a1ef' };
+const PQ_EXECUTOR_BY_CHAIN = { 1: '0x00000030d983b5fb0c3d5a5554c9ae0e77d95416', 11155111: '0x00000030d983b5fb0c3d5a5554c9ae0e77d95416' };
 // A vault locked down to PQExecutor: its executor, and its only owner. Such a
 // vault acts only through post-quantum proposals (Admin → QUANTUM).
 function pqLockedVault(v) {

@@ -157,205 +157,42 @@ while the balance is zero. Tokens are not swept.
 
 ## PQExecutor
 
-> **Experimental.** Live on Ethereum mainnet at
-> `0x00000000007760c588F58732769806Da7de8a1EF`. It succeeds `HashSigExecutor`
-> (below), and its external reviews are addressed:
-> [round 1](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-hashsig.md),
-> [round 2](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-pq-round2.md) and
-> [round 3 (Claude Mythos 5.2)](https://github.com/src-company/multisig/blob/main/audit/report-mythos-pq-round3.md).
-> The reviews are AI pipelines reading the code: there is no formal
-> verification yet.
+> **Experimental.** Reviewed by AI pipelines; not formally verified.
 
-One executor for every post-quantum signature scheme. Each key names a
-**verifier contract** and its public-key bytes, so one wallet can mix schemes.
-Adding a scheme means deploying a small verifier, with no executor migration.
-Verifiers are called read-only and cannot touch the executor's state. A flaw in
-one scheme only affects the keys that name it, and in hybrid mode it cannot
-move funds alone.
+An executor module that authorizes a wallet's actions with hash-based
+(post-quantum) signatures: SLH-DSA-SHA2-128s, FIPS 205. In hybrid mode every
+action also needs the owners' ECDSA signatures.
 
-```solidity
-configure(KeyInput[] keys, uint16 threshold, address[] ecdsaSigners, uint16 ecdsaThreshold)  // by the wallet
-deconfigure()                                                                // by the wallet, on uninstall
-execute(address multisig, address target, uint256 value, bytes data, uint48 deadline, uint64 minGas, Sig[] sigs, bytes ecdsa)
-executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline, uint64 minGas)
-cancel(address multisig, bytes32[] hashes, uint48 deadline, Sig[] sigs, bytes ecdsa)          // module queue, and revokes unsubmitted bundles
-cancelWallet(address multisig, bytes32[] txHashes, uint48 deadline, Sig[] sigs, bytes ecdsa)  // wallet queue, strictly ascending
-lockWallet(address multisig, bytes32[] txHashes, uint48 deadline, Sig[] sigs, bytes ecdsa)  // immediate lockdown + cancels
-lockSelf(bytes32[] txHashes)                                                 // the same, called by the wallet
-approveWallet(address multisig, bytes32 hash, bool ok, uint48 deadline, Sig[] sigs, bytes ecdsa)  // ERC-1271 when locked
-approveEcdsa(address multisig, bytes32 hash, bool ok)                        // hybrid signers that are contracts
-```
-
-### Schemes
-
-| Verifier | Scheme | State | Signature | Verify gas |
-|---|---|---|---|---|
-| `SlhDsaSha2_128sVerifier` | SLH-DSA-SHA2-128s, FIPS 205 | Stateless | 7,856 B | ~890k |
-| `TargetSumXmssVerifier` | Target-sum Winternitz XMSS, keccak256 | Stateful | 2,176 + 32·h B | ~81k at h=10, fixed |
-| `WotsXmssVerifier` | WOTS w=16 XMSS, keccak256 (HashSigExecutor's scheme) | Stateful | 2,272 + 32·h B | ~85–100k at h=10 |
-
-- **SLH-DSA** follows the standard exactly, using the SHA-256 precompile. It
-  matches all 28 applicable NIST ACVP test vectors (the 14 pre-hash cases are
-  out of scope) and agrees with noble's implementation. It is stateless: a key
-  signs any number of times and there is nothing to track, so it is the safe
-  default. Calldata adds roughly 125–315k gas per signature.
-- **Target-sum** drops the checksum chains. The signer grinds a randomiser
-  (about 93 tries on average) until the message digits sum to exactly 480. That
-  makes verification a fixed 480 chain steps, about 13% cheaper than classic
-  WOTS on average with no spread. The encoding space is about 2^249.5.
-- **WOTS** is the original scheme. Today's `dapp/hashsig.js` keys work with it
-  unchanged.
-
-A verifier must never revert on malformed input, and must bind a stateful
-signature to its one-time index (`src/mods/interfaces/IPQVerifier.sol`).
-Stateful indexes are burned per key, per chain. The executor itself never burns
-anything for a stateless key.
-
-`configure` limits a wallet to:
-- **at most 12 post-quantum signatures per bundle.** An SLH-DSA signature costs
-  about 1.1M gas with its calldata, and a transaction may use at most 2^24 gas
-  (EIP-7825). A larger threshold could never be carried, and would brick a
-  locked-down wallet.
-- **at most 32 keys.**
-- **each public key once, whatever verifier it names.** The same key behind
-  two copies of a verifier would otherwise let one signature fill two slots.
-- **well-behaved verifiers.** Each verifier must be a contract that is not an
-  EIP-7702 delegated account, and must answer an empty probe with `(false, 0)`.
-  Its code hash is pinned and re-checked on every use, so a verifier whose
-  code changes stops verifying. Use immutable, non-proxy verifiers.
-- **well-formed keys.** The verifier's `validKey` must accept each public key,
-  so a key no signature could match is refused at configure rather than found
-  after a lockdown. One-time indexes burn per (verifier, public key), so only
-  signatures a key's own verifier accepts can use them up.
-
-### How it fits the wallet
-
-- **One timelock.** `execute` queues for the wallet's own `delay()`, read at
-  queue time. There is no separate module delay to fall out of step with it.
-  A matured entry can be released until the earlier of `GRACE` (14 days) and
-  its signed deadline plus the delay, and then expires (`queuedUntil`).
-  `Queued` carries the whole entry, so the logs alone show what will run and
-  anyone can release it. Releases are permissionless, so a queued key
-  rotation takes effect whenever anyone releases it: release rotations
-  yourselves, with nothing else outstanding.
-- **Gas floor.** Every execute signs `minGas`: whoever submits or releases it
-  must give the call at least that much, so a target that swallows a failing
-  inner call cannot be starved into a partial effect. The app signs 0 for a
-  plain transfer and the vault's own estimate, with headroom, for a call.
-- **Freshness.** Every digest carries the wallet's `epoch`, which `configure`
-  and `deconfigure` bump. Rotating keys or thresholds, or uninstalling, kills
-  every outstanding signature and queued entry made under the old set. Every
-  bundle carries a signed `deadline`.
-- **Brakes.** `cancel` (the module's queue) and `cancelWallet` (the wallet's own
-  queue) are immediate at threshold. Each takes a list of entries, and skips
-  entries already gone. Both always verify and burn, so a late cancel never
-  leaves published signatures on unburned leaves. `cancel` also **revokes**
-  every listed digest that is not queued: a bundle signed but not yet
-  submitted can then never run. Cancels and locks are one-shot (`spent`), so a
-  leaked bundle cannot be replayed later.
-- **Authority from install.** The post-quantum threshold outranks the ECDSA
-  owners from the moment the module is installed: with no delay it can cancel
-  what they queue and remove them all. Choose the threshold with that in mind.
-- **Lockdown.** `lockWallet` makes the module the wallet's sole owner
-  immediately, at threshold.
-  - It reads the live owner list and removes every other owner, including when
-    the module is already a co-owner.
-  - **In the same transaction it cancels the listed entries of the wallet's own
-    queue.** That queue checks no owners and never expires, so one surviving
-    `setExecutor`, `addOwner` or `delegateCall` entry could take over a locked
-    wallet. List every pending entry (the dapp rebuilds them from `Queued`
-    events), and lock before a break rather than during one.
-  - The wallet can do the same to itself with `lockSelf(txHashes)`.
-  - It refuses unconfigured wallets and EIP-7702 accounts, whose EOA key would
-    keep control.
-  - Until lockdown, the wallet's ECDSA owners keep full authority after the
-    wallet delay.
-  - Lockdown moves no funds: anything that does still waits out the timelock.
-- **Recovery path.** Every call the module makes into the wallet carries a
-  `v = 0` slot naming the module. If the executor is ever changed away from it,
-  the module, as sole owner at threshold 1, can still act through the wallet's
-  owner path.
-- **ERC-1271.** A locked wallet has no owner key to sign with. `approveWallet`
-  (threshold-signed, consumes the nonce) approves a hash in the wallet's own
-  `approve` registry instead.
-- **Hybrid mode,** as in `HashSigExecutor`. With `ecdsaThreshold != 0`, every
-  action (cancels and lock included) also needs ECDSA signatures from a signer
-  set held in the module.
-  - A signer that is a contract (a smart account) approves the digest on chain
-    with `approveEcdsa` and takes a `v = 0` slot. Any number of them can sign
-    one bundle.
-  - A `v = 0` slot counts only with an on-chain approval of that exact
-    digest; being the transaction sender is not enough. High-s signatures are
-    rejected.
-
-### The safe default
-
-`dapp/pqexecutor.js` builds the recommended setup in one transaction, so users
-don't choose schemes:
-
-- one stateless SLH-DSA key per owner;
-- hybrid mode with the owners' existing wallets;
-- lockdown.
-
-There are two forms:
-
-- `safeDefaultNewWallet` creates a wallet that is locked down from birth. Its
-  factory salt is bound to the caller, with a random tail. An open salt would
-  let anyone take the address, on this chain or another, with their own owners.
-- `safeDefaultUpgrade` is one batch for an existing wallet, proposed through its
-  normal flow. In order, it:
-  1. configures the module;
-  2. installs it as executor;
-  3. calls the module's `lockSelf(pending)`, which removes the owners read on
-     chain, so a proposal cannot leave anyone behind with sole ECDSA control,
-     and cancels the pending wallet-queue entries it was given in the same
-     step. Entries queued after the proposal was built survive until a
-     `cancelWallet`.
-
-Both are pinned byte for byte against a Solidity rebuild, and run end to end on
-real wallets (`test/PQExecutorPlans.t.sol`). EIP-7702 accounts cannot be locked
-down, so the upgrade must not be offered to them.
-
-### Deploying
-
-`script/DeployPQ.s.sol` deploys the executor and the three verifiers through
-CreateX CREATE3. Addresses depend only on the deployer and the salt, not on the
-bytecode, so they survive audit-driven code changes and match on every chain.
-
-Every salt is **bound to the deployer**. With CREATE3 an open salt would let
-anyone deploy arbitrary code at the address first. The consequence is that only
-that deployer key can ever fill these addresses on any chain, so for mainnet the
-key needs protecting.
-
-The script refuses mainnet unless `ALLOW_MAINNET=true`, and is tested against
-CreateX's real bytecode (`test/DeployPQ.t.sol`).
-
-| Ethereum mainnet | Address |
+| Contract | Address (Ethereum and Sepolia) |
 |---|---|
-| `PQExecutor` | `0x00000000007760c588F58732769806Da7de8a1EF` |
+| `PQExecutor` | `0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416` |
 | `SlhDsaSha2_128sVerifier` | `0x837022dC1B516D91b3265b98E2d8aD4CF2d37b7a` |
-| `WotsXmssVerifier` | `0x6C95b0D1858c5E04AeeFB96dc9C7a52Ec0680Bc0` |
-| `TargetSumXmssVerifier` | `0xeaBE30C865cb7AEE3DF86fc5e28af9ac5F7bAD29` |
 
-All four are verified on Etherscan and Sourcify (exact match), built with solc
-0.8.39 and 9,999,999 optimizer runs (`FOUNDRY_PROFILE=pq`). The executor sits at
-a tokenized CREATE3 vanity address (deployed through the market's `deploy`);
-the verifiers went through CreateX with salts bound to the deployer.
+Built with solc 0.8.39, Osaka, 9,999,999 runs (`FOUNDRY_PROFILE=pq`). Earlier
+PQExecutor deployments at other addresses are retired: do not use them.
 
-> **Use SLH-DSA keys only with this deployment.** It burns one-time indexes per
-> public key, whatever verifier names the key, so anyone can register a
-> stateful key's public bytes under a verifier of their own and burn its
-> indexes, freezing a wallet that depends on it. Do not configure WOTS or
-> target-sum keys here. SLH-DSA is stateless and unaffected.
+The contract's NatSpec is the specification, and
+[the review response](https://github.com/src-company/multisig/blob/main/audit/report-mythos-pq-round3.md)
+records what changed and why. Things to know before using it:
 
-Sepolia still holds the previous executor (v1, `0x00000000b628…c2cE`), whose
-signed messages differ from v2's, so the app does not offer it there.
-
-Sepolia now charges far more for new state than Foundry's local EVM does,
-about 1,600 gas per deployed byte. `forge script`'s gas limits come out too
-low there, and the first broadcast reverted. Send each CreateX call with the
-node's own `eth_estimateGas` plus a margin. The executor took 28.8M gas,
-which Sepolia allowed.
+- **Locked means locked.** Once PQExecutor is a wallet's only owner, the wallet
+  acts only through it. Switching the executor away without first handing
+  ownership to someone else freezes the wallet. A locked wallet cannot produce
+  ERC-1271 signatures.
+- **Keys live with the signers.** Losing keys below the threshold is
+  unrecoverable. Export backups.
+- **Upgrade before keys are compromised.** An attacker who already holds an
+  unlocked wallet's owner keys can queue transactions ahead of a lock. For
+  anything valuable, create a wallet that is locked from birth.
+- **Release key rotations yourselves.** Releases are permissionless.
+- **Gas.** A 12-signature transfer uses about 13.5M gas, under the 2^24
+  per-transaction cap. An *immediate* change that also writes many new keys can
+  exceed it (12 post-quantum + 32 ECDSA signatures expanding to 32 keys does):
+  give the wallet a timelock so authorization and execution are separate
+  transactions, or use a threshold of 11 or less. After Glamsterdam, state gas
+  is charged on top, and deployments and configuration need larger gas limits.
+- **SLH-DSA only.** The app offers no other scheme. One-time-key schemes need
+  signer-side index management and are not recommended.
 
 ## HashSigExecutor
 

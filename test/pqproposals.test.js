@@ -259,7 +259,7 @@ test('a wallet whose executor is not the configured PQExecutor is refused', asyn
   }
   // A chain with no configured executor is refused before any chain read.
   let read = false;
-  const other = backend({ getWallet: async () => ({ chain_id: 11155111, address: VAULT }), readPQState: async () => { read = true; } });
+  const other = backend({ getWallet: async () => ({ chain_id: 8453, address: VAULT }), readPQState: async () => { read = true; } });
   assert.equal((await request(body(f, pqSig()), other)).status, 403);
   assert.equal(read, false);
   // An operator-configured map is honoured.

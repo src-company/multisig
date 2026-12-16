@@ -328,25 +328,16 @@
   // when the executor here has code there; until then this is inert.
   // Sepolia: deployed 2026-11-30, code hashes checked against this build.
   const DEPLOYMENTS = {
-    // Ethereum mainnet: PQExecutor v2, deployed 2026-12-16 through a tokenized
-    // CREATE3 vanity address; verifiers through CreateX. Sourcify exact match.
+    // Ethereum and Sepolia: the same PQExecutor and SLH-DSA verifier, at the
+    // same addresses (CREATE3), identical bytecode. SLH-DSA is the only scheme
+    // this interface offers.
     1: {
-      executor: '0x00000000007760c588F58732769806Da7de8a1EF',
-      // SLH-DSA only. This executor burns one-time indexes per public key, so
-      // anyone can burn a stateful key's indexes through a verifier of their
-      // own: the WOTS and target-sum verifiers must not be used with it.
+      executor: '0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416',
       verifiers: { slhdsa: '0x837022dC1B516D91b3265b98E2d8aD4CF2d37b7a' },
     },
-    // Sepolia holds the previous executor (v1), whose signed messages differ
-    // from v2's, so it is not offered: a vault created there would be signed
-    // for the wrong contract. Redeploy v2 here to bring Sepolia back.
     11155111: {
-      executor: null,
-      verifiers: {
-        slhdsa: '0x5Ce3A739757323aF403Be00E0C574b9ecABcCD42',
-        wots: '0xFf4d11415B8040F965a70EDe921F50E3374640d5',
-        targetsum: '0xb0136049cEA46bD07333feeDC5a2f116cc5a4Cd4',
-      },
+      executor: '0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416',
+      verifiers: { slhdsa: '0x837022dC1B516D91b3265b98E2d8aD4CF2d37b7a' },
     },
   };
 

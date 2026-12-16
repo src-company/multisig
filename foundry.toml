@@ -10,6 +10,7 @@ fs_permissions = [{ access = "read", path = "./test/fixtures" }]
 #   FOUNDRY_PROFILE=pq forge test --match-path "test/PQ*.t.sol"
 [profile.pq]
 solc_version = "0.8.39"
+evm_version = "osaka"
 optimizer = true
 optimizer_runs = 9_999_999
 fs_permissions = [{ access = "read", path = "./test/fixtures" }]

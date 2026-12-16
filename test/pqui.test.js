@@ -60,7 +60,7 @@ vm.runInContext(`
   function lsSet(k, v) { STORE[k] = v; }
   function render() {}
   function esc(s) { return String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'); }
-  var NETS = [{ name: 'ETHEREUM', id: 1 }, { name: 'SEPOLIA', id: 11155111, test: true }];
+  var NETS = [{ name: 'ETHEREUM', id: 1 }, { name: 'BASE', id: 8453 }];
   var ethers = globalThis.ethers;
   var CODE = '0x60';
   function makeProvider() { return { getCode: async () => CODE }; }
@@ -105,7 +105,7 @@ const key = VAULT.toLowerCase();
 
 test('the QUANTUM tab exists only where PQExecutor is deployed', () => {
   assert.strictEqual(sandbox.pqChain(1), true);
-  assert.strictEqual(sandbox.pqChain(11155111), false, 'Sepolia holds the previous version');
+  assert.strictEqual(sandbox.pqChain(11155111), true);
   assert.strictEqual(sandbox.pqChain(999), false);
 });
 
@@ -270,14 +270,14 @@ test('the deploy context needs a key for every owner and builds the hybrid confi
 test('the create option appears only where PQExecutor is live and asks for keys when enabled', () => {
   vm.runInContext(`you = ${JSON.stringify(OWNERS[0])};`, sandbox);
   const form = (net, pq) => ({ net, pq, owners: [{ addr: OWNERS[0] }, { addr: OWNERS[1], pqKey: '' }] });
-  // Elsewhere (net 1 = Sepolia here): a pointer to the live chain, never the form.
+  // Elsewhere (net 1 = Base here): a pointer to a live chain, never the form.
   let html = sandbox.renderCreatePQ(form(1, true));
-  assert.match(html, /ETHEREUM ONLY/);
+  assert.match(html, /ETHEREUM \+ SEPOLIA/);
   assert.match(html, /USE ETHEREUM/);
   assert.doesNotMatch(html, /cf-pq-|CREATE MY POST-QUANTUM KEY/);
   html = sandbox.renderCreatePQ(form(0, false));
   assert.match(html, /QUANTUM-SAFE/);
-  assert.match(html, /ETHEREUM ONLY/);
+  assert.match(html, /EXPERIMENTAL/);
   assert.doesNotMatch(html, /cf-pq-/);
   html = sandbox.renderCreatePQ(form(0, true));
   assert.match(html, /CREATE MY POST-QUANTUM KEY/);

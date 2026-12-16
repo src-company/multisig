@@ -273,7 +273,7 @@ const PQ_LOCK_TYPES = { PQLockWallet: [
 // whose executor() is anything else is refused, and nothing it says is used:
 // configs and keys are read from the configured address, never from whatever
 // the wallet names.
-const DEFAULT_PQ_EXECUTORS = { 1: '0x00000000007760c588F58732769806Da7de8a1EF' };
+const DEFAULT_PQ_EXECUTORS = { 1: '0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416', 11155111: '0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416' };
 // How far ahead of the module's nonce a proposal may sit. A queue of proposals
 // is legitimate; an unbounded one is free storage.
 const PQ_NONCE_WINDOW = 64;
