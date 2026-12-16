@@ -98,7 +98,7 @@ comes from the stored row and none from the request.
 2. The wallet record (chain, address) from the database.
 3. At one block: the wallet's `executor()` must be the chain's configured
    PQExecutor (`PQ_EXECUTORS`, a JSON map from chain id to address; default
-   `{"11155111":"0x00000000b6283E903Fb49E8734609676d494c2cE"}`). The module's
+   `{"1":"0x00000000007760c588F58732769806Da7de8a1EF"}`). The module's
    `configs(wallet)` and `getKeys(wallet)` are read from that configured
    address, never from whatever the wallet names. The wallet must be
    configured (threshold > 0); `epoch` must be its current epoch; for execute

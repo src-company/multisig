@@ -41,6 +41,15 @@ uint256 constant HEAD = 70 * 32
 
 
 ## Functions
+### validKey
+
+96 bytes: seed, root, and a tree height of at most MAX_HEIGHT.
+
+
+```solidity
+function validKey(bytes calldata publicKey) external pure returns (bool);
+```
+
 ### verify
 
 

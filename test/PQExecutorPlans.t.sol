@@ -118,7 +118,7 @@ contract PQExecutorPlansTest is Test {
         vm.etch(executor, address(new PQExecutor()).code);
         vm.chainId(31337);
         PQExecutor x = PQExecutor(executor);
-        bytes32 d = x.getExecuteHash(wallet, address(0xdead), 1, hex"1234", 3, 2, 1900000000);
+        bytes32 d = x.getExecuteHash(wallet, address(0xdead), 1, hex"1234", 3, 2, 1900000000, 50000);
         assertEq(d, vm.parseJsonBytes32(json, ".executeDigest"), "execute");
         bytes32[] memory pending = vm.parseJsonBytes32Array(json, ".scenario.pending");
         bytes32[] memory both = new bytes32[](pending.length + 1);
@@ -126,9 +126,11 @@ contract PQExecutorPlansTest is Test {
             both[i] = pending[i];
         }
         both[pending.length] = d;
-        assertEq(x.getCancelHash(wallet, both, 2), vm.parseJsonBytes32(json, ".cancelDigest"), "cancel");
+        assertEq(x.getCancelHash(wallet, both, 2, 1900000000), vm.parseJsonBytes32(json, ".cancelDigest"), "cancel");
         assertEq(
-            x.getCancelWalletHash(wallet, pending, 2), vm.parseJsonBytes32(json, ".cancelWalletDigest"), "cancelWallet"
+            x.getCancelWalletHash(wallet, pending, 2, 1900000000),
+            vm.parseJsonBytes32(json, ".cancelWalletDigest"),
+            "cancelWallet"
         );
         assertEq(x.getLockHash(wallet, pending, 2, 1900000000), vm.parseJsonBytes32(json, ".lockDigest"), "lock");
     }
@@ -200,7 +202,7 @@ contract PQExecutorPlansTest is Test {
     function _assertSafePosture(Multisig w, uint256 leaf) internal {
         _assertLocked(w);
         (, uint32 n, uint32 ep,) = pq.configs(address(w));
-        bytes32 d = pq.getExecuteHash(address(w), address(sink), 1, "", n, ep, type(uint48).max);
+        bytes32 d = pq.getExecuteHash(address(w), address(sink), 1, "", n, ep, type(uint48).max, 0);
         PQExecutor.Sig[] memory s = _pqSigs(d, leaf);
         bytes memory e = _ownerSigs(d);
         _assertHalvesRefused(w, s, e);
@@ -223,18 +225,18 @@ contract PQExecutorPlansTest is Test {
 
     function _assertHalvesRefused(Multisig w, PQExecutor.Sig[] memory s, bytes memory e) internal {
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", type(uint48).max, s, "");
+        pq.execute(address(w), address(sink), 1, "", type(uint48).max, 0, s, "");
         vm.expectRevert(PQExecutor.InvalidSig.selector);
-        pq.execute(address(w), address(sink), 1, "", type(uint48).max, new PQExecutor.Sig[](0), e);
+        pq.execute(address(w), address(sink), 1, "", type(uint48).max, 0, new PQExecutor.Sig[](0), e);
     }
 
     function _assertBothMove(Multisig w, PQExecutor.Sig[] memory s, bytes memory e, uint32 n, uint32 ep) internal {
         uint256 before = address(sink).balance;
         uint256 delay = pq.effectiveDelay(address(w));
-        pq.execute(address(w), address(sink), 1, "", type(uint48).max, s, e);
+        pq.execute(address(w), address(sink), 1, "", type(uint48).max, 0, s, e);
         if (delay != 0) {
             vm.warp(block.timestamp + delay);
-            pq.executeQueued(address(w), address(sink), 1, "", n, ep, type(uint48).max);
+            pq.executeQueued(address(w), address(sink), 1, "", n, ep, type(uint48).max, 0);
         }
         assertEq(address(sink).balance, before + 1);
     }

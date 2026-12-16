@@ -255,13 +255,15 @@ async function verifyPQKey(input, { getWallet, readOwner }, now = Date.now()) {
 const PQ_EXECUTE_TYPES = { PQExecute: [
   { name: 'multisig', type: 'address' }, { name: 'target', type: 'address' },
   { name: 'value', type: 'uint256' }, { name: 'data', type: 'bytes' }, { name: 'nonce', type: 'uint32' },
-  { name: 'epoch', type: 'uint32' }, { name: 'deadline', type: 'uint48' },
+  { name: 'epoch', type: 'uint32' }, { name: 'deadline', type: 'uint48' }, { name: 'minGas', type: 'uint64' },
 ] };
 const PQ_CANCEL_TYPES = { PQCancel: [
   { name: 'multisig', type: 'address' }, { name: 'hashes', type: 'bytes32[]' }, { name: 'epoch', type: 'uint32' },
+  { name: 'deadline', type: 'uint48' },
 ] };
 const PQ_CANCEL_WALLET_TYPES = { PQCancelWallet: [
   { name: 'multisig', type: 'address' }, { name: 'txHashes', type: 'bytes32[]' }, { name: 'epoch', type: 'uint32' },
+  { name: 'deadline', type: 'uint48' },
 ] };
 const PQ_LOCK_TYPES = { PQLockWallet: [
   { name: 'multisig', type: 'address' }, { name: 'txHashes', type: 'bytes32[]' },
@@ -271,7 +273,7 @@ const PQ_LOCK_TYPES = { PQLockWallet: [
 // whose executor() is anything else is refused, and nothing it says is used:
 // configs and keys are read from the configured address, never from whatever
 // the wallet names.
-const DEFAULT_PQ_EXECUTORS = { 11155111: '0x00000000b6283E903Fb49E8734609676d494c2cE' };
+const DEFAULT_PQ_EXECUTORS = { 1: '0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416', 11155111: '0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416' };
 // How far ahead of the module's nonce a proposal may sit. A queue of proposals
 // is legitimate; an unbounded one is free storage.
 const PQ_NONCE_WINDOW = 64;
@@ -285,12 +287,14 @@ const PQ_BODY_LIMIT = 128 * 1024;
 const PQ_ROUTES = ['/pq-proposal', '/pq-signature'];
 // Proposal-field names per kind, so a field belonging to another kind is refused.
 const PQ_KIND_FIELDS = {
-  execute: ['nonce', 'deadline', 'target', 'value', 'call_data'],
+  execute: ['nonce', 'deadline', 'min_gas', 'target', 'value', 'call_data'],
   lock: ['deadline', 'hashes'],
-  cancel: ['hashes'],
-  cancelWallet: ['hashes'],
+  cancel: ['deadline', 'hashes'],
+  cancelWallet: ['deadline', 'hashes'],
 };
-const PQ_ALL_FIELDS = ['nonce', 'deadline', 'target', 'value', 'call_data', 'hashes'];
+const PQ_ALL_FIELDS = ['nonce', 'deadline', 'min_gas', 'target', 'value', 'call_data', 'hashes'];
+// A signed gas floor above the per-transaction cap (EIP-7825) could never be met.
+const PQ_MIN_GAS_MAX = 2 ** 24;
 const pqIface = new ethers.Interface([
   'function configs(address multisig) view returns (uint16 threshold, uint32 nonce, uint32 epoch, uint16 ecdsaThreshold)',
   'function getKeys(address multisig) view returns (tuple(address verifier, bytes32 id, bytes publicKey, bytes32 codehash)[])',
@@ -310,15 +314,17 @@ function pqFields(src) {
   }
   const u32 = v => Number.isInteger(v) && v >= 0 && v <= 2147483647;
   check(u32(src.epoch), 'Invalid epoch');
-  const out = { kind, epoch: src.epoch, nonce: null, deadline: null, target: null, value: null, call_data: null, hashes: null };
+  const out = { kind, epoch: src.epoch, nonce: null, deadline: null, min_gas: null, target: null, value: null, call_data: null, hashes: null };
   if (kind === 'execute') {
     check(u32(src.nonce), 'Invalid nonce');
     out.nonce = src.nonce;
+    const g = src.min_gas == null ? 0 : src.min_gas;
+    check(Number.isInteger(g) && g >= 0 && g <= PQ_MIN_GAS_MAX, 'Invalid minimum gas');
+    out.min_gas = g;
   }
-  if (kind === 'execute' || kind === 'lock') {
-    check(Number.isInteger(src.deadline) && src.deadline > 0 && src.deadline < 2 ** 48, 'Invalid deadline');
-    out.deadline = src.deadline;
-  }
+  // Every kind carries a signed deadline.
+  check(Number.isInteger(src.deadline) && src.deadline > 0 && src.deadline < 2 ** 48, 'Invalid deadline');
+  out.deadline = src.deadline;
   if (kind === 'execute') {
     check(typeof src.target === 'string' && /^0x[0-9a-f]{40}$/i.test(src.target), 'Invalid target');
     // A decimal string. A stored row's small value can come back from PostgREST
@@ -352,9 +358,10 @@ function pqDigest(f, chainId, executor, multisig) {
   multisig = multisig.toLowerCase();
   switch (f.kind) {
     case 'execute': return ethers.TypedDataEncoder.hash(domain, PQ_EXECUTE_TYPES, {
-      multisig, target: f.target, value: f.value, data: f.call_data, nonce: f.nonce, epoch: f.epoch, deadline: f.deadline });
-    case 'cancel': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_TYPES, { multisig, hashes: f.hashes, epoch: f.epoch });
-    case 'cancelWallet': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_WALLET_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch });
+      multisig, target: f.target, value: f.value, data: f.call_data, nonce: f.nonce, epoch: f.epoch, deadline: f.deadline,
+      minGas: f.min_gas });
+    case 'cancel': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_TYPES, { multisig, hashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
+    case 'cancelWallet': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_WALLET_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
     case 'lock': return ethers.TypedDataEncoder.hash(domain, PQ_LOCK_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
   }
   throw new RequestError(400, 'Unsupported proposal kind');
@@ -436,7 +443,7 @@ async function verifyPQProposal(input, deps, now = Date.now()) {
   const { digest, signer, key_index } = await admitPQ(f, sig, wallet, deps, now);
   return { fn: 'put_pq_proposal', args: {
     p_wallet_id: input.wallet_id, p_chain_id: wallet.chain_id, p_kind: f.kind,
-    p_nonce: f.nonce, p_epoch: f.epoch, p_deadline: f.deadline, p_target: f.target,
+    p_nonce: f.nonce, p_epoch: f.epoch, p_deadline: f.deadline, p_min_gas: f.min_gas, p_target: f.target,
     p_value: f.value, p_call_data: f.call_data, p_hashes: f.hashes, p_digest: digest,
     p_description: input.description ?? null,
     p_sig_kind: sig.kind, p_signer: signer, p_key_index: key_index, p_signature: sig.signature,
@@ -901,12 +908,12 @@ function dependencies({ postgrestUrl, jwtSecret, rpcUrls, pqExecutors = DEFAULT_
     // co-signature is checked against the row and never against the request.
     async getPQProposal(id) {
       const rows = await json(
-        `${postgrestUrl}/pq_proposals?select=kind,nonce,epoch,deadline,target,value,call_data,hashes,digest,wallets(chain_id,address)&id=eq.${encodeURIComponent(id)}&limit=1`,
+        `${postgrestUrl}/pq_proposals?select=kind,nonce,epoch,deadline,min_gas,target,value,call_data,hashes,digest,wallets(chain_id,address)&id=eq.${encodeURIComponent(id)}&limit=1`,
         undefined, 'getPQProposal');
       const row = rows && rows[0];
       if (!row || !row.wallets) return null;
       return {
-        kind: row.kind, nonce: row.nonce, epoch: row.epoch, deadline: row.deadline, target: row.target,
+        kind: row.kind, nonce: row.nonce, epoch: row.epoch, deadline: row.deadline, min_gas: row.min_gas, target: row.target,
         value: row.value, call_data: row.call_data, hashes: row.hashes, digest: row.digest,
         chain_id: row.wallets.chain_id, address: row.wallets.address,
       };

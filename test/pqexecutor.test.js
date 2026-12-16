@@ -182,11 +182,13 @@ test('the upgrade waits for every owner and uses only verified keys', () => {
   assert.throws(() => PQExec.upgradeFromRegistry({ ...base, deployment: null, rows: [] }), /not offered/);
 });
 
-test('post-quantum is live on Sepolia and inert where the executor is not deployed', () => {
-  const d = PQExec.deployment(11155111);
-  assert.strictEqual(d.executor, '0x00000000b6283E903Fb49E8734609676d494c2cE');
-  assert.ok(d.verifiers.slhdsa && d.verifiers.wots && d.verifiers.targetsum);
-  assert.strictEqual(PQExec.deployment(1), null);
+test('post-quantum is live on Ethereum and Sepolia, SLH-DSA only, and inert elsewhere', () => {
+  for (const id of [1, 11155111]) {
+    const d = PQExec.deployment(id);
+    assert.strictEqual(d.executor, '0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416');
+    assert.deepStrictEqual(Object.keys(d.verifiers), ['slhdsa']);
+  }
+  assert.strictEqual(PQExec.deployment(8453), null);
 });
 
 // ── operating a locked wallet ────────────────────────────────────────────
@@ -197,11 +199,13 @@ const PLANS = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
 
 test('proposalDigest reproduces the contract-checked digests for every kind', () => {
   const ctx = { chainId: 31337, executor: SCENARIO.executor, multisig: SCENARIO.wallet };
-  const exec = { kind: 'execute', epoch: 2, nonce: 3, deadline: 1900000000, target: A(0xdead), value: '1', call_data: '0x1234' };
+  const exec = { kind: 'execute', epoch: 2, nonce: 3, deadline: 1900000000, min_gas: 50000, target: A(0xdead), value: '1', call_data: '0x1234' };
   assert.strictEqual(PQExec.proposalDigest(exec, ctx), PLANS.executeDigest);
+  // minGas is signed: a different floor is a different digest.
+  assert.notStrictEqual(PQExec.proposalDigest({ ...exec, min_gas: 0 }, ctx), PLANS.executeDigest);
   const hashes = SCENARIO.pending.concat([PLANS.executeDigest]);
-  assert.strictEqual(PQExec.proposalDigest({ kind: 'cancel', epoch: 2, hashes }, ctx), PLANS.cancelDigest);
-  assert.strictEqual(PQExec.proposalDigest({ kind: 'cancelWallet', epoch: 2, hashes: SCENARIO.pending }, ctx), PLANS.cancelWalletDigest);
+  assert.strictEqual(PQExec.proposalDigest({ kind: 'cancel', epoch: 2, hashes, deadline: 1900000000 }, ctx), PLANS.cancelDigest);
+  assert.strictEqual(PQExec.proposalDigest({ kind: 'cancelWallet', epoch: 2, hashes: SCENARIO.pending, deadline: 1900000000 }, ctx), PLANS.cancelWalletDigest);
   assert.strictEqual(PQExec.proposalDigest({ kind: 'lock', epoch: 2, hashes: SCENARIO.pending, deadline: 1900000000 }, ctx), PLANS.lockDigest);
   assert.throws(() => PQExec.proposalDigest({ kind: 'nope', epoch: 0 }, ctx), /unknown/);
 });
@@ -248,16 +252,20 @@ test('bundles pick by key index and signer order, and say what is missing', () =
 
 test('submit and release calldata decode back to the proposal', () => {
   const iface = new ethers.Interface(PQExec.ABI);
-  const row = { kind: 'execute', epoch: 2, nonce: 3, deadline: 1900000000, target: A(0xdead), value: '5', call_data: '0x1234' };
+  const row = { kind: 'execute', epoch: 2, nonce: 3, deadline: 1900000000, min_gas: 70000, target: A(0xdead), value: '5', call_data: '0x1234' };
   const bundle = { sigs: [{ key: 0, signature: '0xaa' }], ecdsa: '0x' };
   const d = iface.decodeFunctionData('execute', PQExec.submitData(row, SCENARIO.wallet, bundle));
   assert.strictEqual(d[1].toLowerCase(), row.target);
   assert.strictEqual(d[2], 5n);
   assert.strictEqual(Number(d[4]), row.deadline);
+  assert.strictEqual(Number(d[5]), 70000, 'minGas is submitted as signed');
   const q = iface.decodeFunctionData('executeQueued', PQExec.executeQueuedData(row, SCENARIO.wallet));
-  assert.deepStrictEqual([Number(q[4]), Number(q[5]), Number(q[6])], [3, 2, 1900000000]);
-  const c = iface.decodeFunctionData('cancel', PQExec.submitData({ kind: 'cancel', epoch: 2, hashes: SCENARIO.pending }, SCENARIO.wallet, bundle));
+  assert.deepStrictEqual([Number(q[4]), Number(q[5]), Number(q[6]), Number(q[7])], [3, 2, 1900000000, 70000]);
+  const c = iface.decodeFunctionData('cancel', PQExec.submitData({ kind: 'cancel', epoch: 2, hashes: SCENARIO.pending, deadline: 1800000000 }, SCENARIO.wallet, bundle));
   assert.deepStrictEqual(plain(c[1]), SCENARIO.pending);
+  assert.strictEqual(Number(c[2]), 1800000000);
+  const cw = iface.decodeFunctionData('cancelWallet', PQExec.submitData({ kind: 'cancelWallet', epoch: 2, hashes: SCENARIO.pending, deadline: 1800000000 }, SCENARIO.wallet, bundle));
+  assert.strictEqual(Number(cw[2]), 1800000000);
   const l = iface.decodeFunctionData('lockWallet', PQExec.submitData({ kind: 'lock', epoch: 2, hashes: SCENARIO.pending, deadline: 1900000000 }, SCENARIO.wallet, bundle));
   assert.deepStrictEqual(plain(l[1]), SCENARIO.pending);
   assert.strictEqual(Number(l[2]), 1900000000);
@@ -270,11 +278,11 @@ function buildPlans() {
   });
   const digest = PQExec.executeDigest({
     chainId: 31337, executor: SCENARIO.executor, multisig: SCENARIO.wallet, target: A(0xdead), value: 1, data: '0x1234',
-    nonce: 3, epoch: 2, deadline: 1900000000,
+    nonce: 3, epoch: 2, deadline: 1900000000, minGas: 50000,
   });
   const base = { chainId: 31337, executor: SCENARIO.executor, multisig: SCENARIO.wallet, epoch: 2 };
-  const cancel = PQExec.cancelDigest({ ...base, hashes: SCENARIO.pending.concat([digest]) });
-  const cancelWallet = PQExec.cancelWalletDigest({ ...base, txHashes: SCENARIO.pending });
+  const cancel = PQExec.cancelDigest({ ...base, hashes: SCENARIO.pending.concat([digest]), deadline: 1900000000 });
+  const cancelWallet = PQExec.cancelWalletDigest({ ...base, txHashes: SCENARIO.pending, deadline: 1900000000 });
   const lock = PQExec.lockDigest({ ...base, txHashes: SCENARIO.pending, deadline: 1900000000 });
   return plain({
     note: 'Generated by test/pqexecutor.test.js from dapp/pqexecutor.js; rebuilt in Solidity by test/PQExecutorPlans.t.sol.',

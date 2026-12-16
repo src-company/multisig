@@ -389,7 +389,7 @@ GRANT EXECUTE ON FUNCTION put_pq_key(uuid, text, text, text, bigint, text) TO me
 REVOKE ALL ON pq_proposals, pq_signatures FROM PUBLIC, anon;
 GRANT SELECT ON pq_proposals, pq_signatures TO anon;
 GRANT SELECT ON pq_keys, pq_proposals, pq_signatures TO reader;
-REVOKE ALL ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, bigint, text, numeric, text, text[], text, text, text, text, int, text) FROM PUBLIC, anon;
 REVOKE ALL ON FUNCTION put_pq_signature(uuid, text, text, int, text) FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) TO proposal_writer;
+GRANT EXECUTE ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, bigint, text, numeric, text, text[], text, text, text, text, int, text) TO proposal_writer;
 GRANT EXECUTE ON FUNCTION put_pq_signature(uuid, text, text, int, text) TO proposal_writer;

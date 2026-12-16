@@ -27,7 +27,7 @@ for (const f of ['ethers.slim.min.js', 'hashsig.js', 'pqexecutor.js']) {
 }
 const { PQExec } = sandbox;
 
-const CHAIN = 11155111;
+const CHAIN = 1;
 const EXECUTOR = DEFAULT_PQ_EXECUTORS[CHAIN]; // checksummed, as a client would pass it
 const WALLET_ID = '11111111-1111-4111-8111-111111111111';
 const PROPOSAL_ID = '22222222-2222-4222-8222-222222222222';
@@ -68,11 +68,11 @@ function sign(hash, key = 1n) {
 
 // ── fixtures ─────────────────────────────────────────────────────────────
 const FIELDS = {
-  execute: { kind: 'execute', nonce: 5, epoch: 2, deadline: DEADLINE, target: TARGET,
+  execute: { kind: 'execute', nonce: 5, epoch: 2, deadline: DEADLINE, min_gas: 120000, target: TARGET,
     value: '900719925474099312345', call_data: '0xa9059cbb' + '00'.repeat(64) },
   lock: { kind: 'lock', epoch: 2, deadline: DEADLINE, hashes: [] },
-  cancel: { kind: 'cancel', epoch: 2, hashes: HASHES },
-  cancelWallet: { kind: 'cancelWallet', epoch: 2, hashes: HASHES },
+  cancel: { kind: 'cancel', epoch: 2, deadline: DEADLINE, hashes: HASHES },
+  cancelWallet: { kind: 'cancelWallet', epoch: 2, deadline: DEADLINE, hashes: HASHES },
 };
 
 // The browser's digest for a set of fields.
@@ -80,10 +80,10 @@ function clientDigest(f, { chainId = CHAIN, executor = EXECUTOR, multisig = VAUL
   const base = { chainId, executor, multisig };
   switch (f.kind) {
     case 'execute': return PQExec.executeDigest({ ...base, target: f.target, value: f.value, data: f.call_data,
-      nonce: f.nonce, epoch: f.epoch, deadline: f.deadline });
+      nonce: f.nonce, epoch: f.epoch, deadline: f.deadline, minGas: f.min_gas || 0 });
     case 'lock': return PQExec.lockDigest({ ...base, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
-    case 'cancel': return PQExec.cancelDigest({ ...base, hashes: f.hashes, epoch: f.epoch });
-    case 'cancelWallet': return PQExec.cancelWalletDigest({ ...base, txHashes: f.hashes, epoch: f.epoch });
+    case 'cancel': return PQExec.cancelDigest({ ...base, hashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
+    case 'cancelWallet': return PQExec.cancelWalletDigest({ ...base, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
   }
 }
 
@@ -116,7 +116,7 @@ function backend(overrides = {}, { fields = FIELDS.execute, sig = SLH_SIG, index
 }
 // The row as PostgREST returns it: absent fields as null.
 function stored(f) {
-  return { kind: f.kind, nonce: f.nonce ?? null, epoch: f.epoch, deadline: f.deadline ?? null, target: f.target ?? null,
+  return { kind: f.kind, nonce: f.nonce ?? null, epoch: f.epoch, deadline: f.deadline ?? null, min_gas: f.min_gas ?? null, target: f.target ?? null,
     value: f.value ?? null, call_data: f.call_data ?? null, hashes: f.hashes ? f.hashes.map(h => h.toLowerCase()) : null,
     digest: clientDigest(f) };
 }
@@ -153,7 +153,7 @@ test('the service digest equals dapp/pqexecutor.js for all four kinds', () => {
 test('the digest binds chain, executor and wallet', () => {
   const f = FIELDS.lock;
   const d = pqDigest(f, CHAIN, EXECUTOR, VAULT);
-  assert.notEqual(d, pqDigest(f, 1, EXECUTOR, VAULT));
+  assert.notEqual(d, pqDigest(f, 11155111, EXECUTOR, VAULT));
   assert.notEqual(d, pqDigest(f, CHAIN, VERIFIER_A, VAULT));
   assert.notEqual(d, pqDigest(f, CHAIN, EXECUTOR, TARGET));
 });
@@ -187,7 +187,8 @@ test('stored fields are normalised and absent ones are null', async () => {
   await request(body(FIELDS.cancel, pqSig()), deps);
   const { args } = deps.calls.saved[0];
   assert.deepEqual(args.p_hashes, HASHES.map(h => h.toLowerCase()));
-  for (const k of ['p_nonce', 'p_deadline', 'p_target', 'p_value', 'p_call_data']) assert.equal(args[k], null, k);
+  for (const k of ['p_nonce', 'p_min_gas', 'p_target', 'p_value', 'p_call_data']) assert.equal(args[k], null, k);
+  assert.equal(args.p_deadline, FIELDS.cancel.deadline, 'a cancel carries its signed deadline');
   const d2 = backend();
   await request(body({ ...FIELDS.execute, target: TARGET.toUpperCase().replace('0X', '0x') }, pqSig(), { description: 'pay rent' }), d2);
   assert.equal(d2.calls.saved[0].args.p_target, TARGET);
@@ -258,7 +259,7 @@ test('a wallet whose executor is not the configured PQExecutor is refused', asyn
   }
   // A chain with no configured executor is refused before any chain read.
   let read = false;
-  const other = backend({ getWallet: async () => ({ chain_id: 1, address: VAULT }), readPQState: async () => { read = true; } });
+  const other = backend({ getWallet: async () => ({ chain_id: 8453, address: VAULT }), readPQState: async () => { read = true; } });
   assert.equal((await request(body(f, pqSig()), other)).status, 403);
   assert.equal(read, false);
   // An operator-configured map is honoured.
@@ -516,7 +517,7 @@ test('readPQState reads executor, configs and keys at one block from the configu
   assert.equal(await readIsEcdsaSigner(CHAIN, EXECUTOR, VAULT, address(1n), '0x99'), true);
   assert.equal(deps.pqExecutors, DEFAULT_PQ_EXECUTORS);
   // An unsupported chain is refused.
-  await assert.rejects(readPQState(1, VAULT, EXECUTOR), /Unsupported chain/);
+  await assert.rejects(readPQState(999, VAULT, EXECUTOR), /Unsupported chain/);
 });
 
 test('both writes reach their RPC with a proposal_writer token', async () => {
@@ -568,4 +569,25 @@ test('a lock lists ascending wallet-queue entries (possibly none) and carries a 
   }
   const past = { ...FIELDS.lock, deadline: Math.floor(Date.now() / 1000) - 1 };
   assert.equal((await request(body(past, pqSig()), backend({}, { fields: past }))).status, 409);
+});
+
+test('minGas is validated and a cancel without a deadline is refused', async () => {
+  for (const g of [-1, 1.5, '1000', 2 ** 24 + 1]) {
+    const f = { ...FIELDS.execute, min_gas: g };
+    const res = await request(body(f, pqSig()), backend({}, { fields: f }));
+    assert.equal(res.status, 400, `min_gas ${g}`);
+  }
+  // Absent means no floor, and is signed as 0.
+  const noFloor = { ...FIELDS.execute };
+  delete noFloor.min_gas;
+  const ok = await request(body(noFloor, pqSig()), backend({}, { fields: { ...noFloor, min_gas: 0 } }));
+  assert.equal(ok.status, 200, ok.body);
+  for (const kind of ['cancel', 'cancelWallet']) {
+    const f = { ...FIELDS[kind] };
+    delete f.deadline;
+    assert.equal((await request(body(f, pqSig()), backend({}, { fields: FIELDS[kind] }))).status, 400, kind);
+  }
+  // A cancel may not carry a gas floor.
+  const bad = { ...FIELDS.cancel, min_gas: 1 };
+  assert.equal((await request(body(bad, pqSig()), backend({}, { fields: bad }))).status, 400);
 });

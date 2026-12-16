@@ -32,6 +32,11 @@ contract WotsXmssVerifier is IPQVerifier {
     // signature head: leaf, r, chain[67], offset of path = 70 words
     uint256 constant HEAD = 70 * 32;
 
+    /// @dev 96 bytes: seed, root, and a tree height of at most MAX_HEIGHT.
+    function validKey(bytes calldata publicKey) external pure returns (bool) {
+        return publicKey.length == 96 && uint256(bytes32(publicKey[64:96])) <= MAX_HEIGHT;
+    }
+
     function verify(bytes calldata publicKey, bytes32 digest, bytes calldata signature)
         external
         pure

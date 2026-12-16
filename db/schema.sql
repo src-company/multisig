@@ -1488,7 +1488,7 @@ BEGIN
   EXCEPTION WHEN others THEN writes_ok := false;
   END;
   RETURN jsonb_build_object(
-    'schema_version', 20261201,
+    'schema_version', 20261216,
     'roles_applied', roles_ok,
     'writes_verified', writes_ok,
     'conflict_indexes', conflict_ok);
@@ -2181,6 +2181,8 @@ CREATE TABLE IF NOT EXISTS pq_proposals (
   nonce       int CHECK (nonce >= 0),
   epoch       int NOT NULL CHECK (epoch >= 0),
   deadline    bigint CHECK (deadline > 0),
+  -- The signed gas floor of an execute (0 = none); at most the per-transaction cap.
+  min_gas     bigint CHECK (min_gas >= 0 AND min_gas <= 16777216),
   target      text CHECK (target ~ '^0x[0-9a-f]{40}$'),
   value       numeric CHECK (value >= 0 AND value = trunc(value)),
   call_data   text CHECK (call_data ~ '^0x([0-9a-f]{2})*$' AND length(call_data) <= 65536),
@@ -2208,6 +2210,20 @@ CREATE TABLE IF NOT EXISTS pq_proposals (
                         AND cardinality(hashes) >= 1
   END)
 );
+-- Upgrades a table created before the gas floor and cancel deadlines. The
+-- shape allows the old rows (an execute with no min_gas, a cancel with no
+-- deadline); put_pq_proposal requires both on every new row.
+ALTER TABLE pq_proposals ADD COLUMN IF NOT EXISTS min_gas bigint CHECK (min_gas >= 0 AND min_gas <= 16777216);
+ALTER TABLE pq_proposals DROP CONSTRAINT IF EXISTS pq_proposals_kind_shape;
+ALTER TABLE pq_proposals ADD CONSTRAINT pq_proposals_kind_shape CHECK (CASE kind
+    WHEN 'execute' THEN nonce IS NOT NULL AND deadline IS NOT NULL AND target IS NOT NULL
+                        AND value IS NOT NULL AND call_data IS NOT NULL AND hashes IS NULL
+    WHEN 'lock'    THEN nonce IS NULL AND deadline IS NOT NULL AND min_gas IS NULL AND target IS NULL
+                        AND value IS NULL AND call_data IS NULL AND hashes IS NOT NULL
+    ELSE                nonce IS NULL AND min_gas IS NULL AND target IS NULL
+                        AND value IS NULL AND call_data IS NULL AND hashes IS NOT NULL
+                        AND cardinality(hashes) >= 1
+  END);
 CREATE INDEX IF NOT EXISTS idx_pq_proposals_wallet ON pq_proposals (wallet_id, proposed_at DESC);
 ALTER TABLE pq_proposals ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS pq_proposals_read ON pq_proposals;
@@ -2241,8 +2257,11 @@ CREATE POLICY pq_signatures_read ON pq_signatures FOR SELECT USING (true);
 -- (wallet_id, digest): a retry, or a second signer proposing the same action,
 -- lands on the existing row and adds a signature to it. proposed_by and
 -- description are the first proposer's and are not rewritten.
+-- The signature before the gas floor. Dropped rather than left as an
+-- overload, so nothing can still write a row without it.
+DROP FUNCTION IF EXISTS put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text);
 CREATE OR REPLACE FUNCTION put_pq_proposal(
-  p_wallet_id uuid, p_chain_id int, p_kind text, p_nonce int, p_epoch int, p_deadline bigint,
+  p_wallet_id uuid, p_chain_id int, p_kind text, p_nonce int, p_epoch int, p_deadline bigint, p_min_gas bigint,
   p_target text, p_value numeric, p_call_data text, p_hashes text[], p_digest text,
   p_description text, p_sig_kind text, p_signer text, p_key_index int, p_signature text
 ) RETURNS uuid AS $$
@@ -2258,6 +2277,10 @@ BEGIN
   END IF;
   p_digest := lower(p_digest); p_signer := lower(p_signer);
   p_target := lower(p_target); p_call_data := lower(p_call_data);
+  -- Every bundle is signed with a deadline, and every execute with a floor.
+  IF p_deadline IS NULL OR (p_kind = 'execute' AND p_min_gas IS NULL) THEN
+    RAISE EXCEPTION 'A deadline (and for an execute, a gas floor) is required';
+  END IF;
   PERFORM rate_gate('pq_propose:' || p_wallet_id::text, 60, interval '1 minute');
 
   SELECT * INTO existing FROM pq_proposals WHERE wallet_id = p_wallet_id AND digest = p_digest FOR UPDATE;
@@ -2266,6 +2289,7 @@ BEGIN
     -- verified; refuse rather than sign it.
     IF existing.kind IS DISTINCT FROM p_kind OR existing.nonce IS DISTINCT FROM p_nonce
        OR existing.epoch IS DISTINCT FROM p_epoch OR existing.deadline IS DISTINCT FROM p_deadline
+       OR existing.min_gas IS DISTINCT FROM p_min_gas
        OR existing.target IS DISTINCT FROM p_target OR existing.value IS DISTINCT FROM p_value
        OR existing.call_data IS DISTINCT FROM p_call_data OR existing.hashes IS DISTINCT FROM p_hashes THEN
       RAISE EXCEPTION 'Stored proposal conflicts with the signed one';
@@ -2275,9 +2299,9 @@ BEGIN
     IF (SELECT count(*) FROM pq_proposals WHERE wallet_id = p_wallet_id) >= 2000 THEN
       RAISE EXCEPTION 'Too many post-quantum proposals recorded for this vault' USING ERRCODE = '54000';
     END IF;
-    INSERT INTO pq_proposals (wallet_id, chain_id, kind, nonce, epoch, deadline, target, value,
+    INSERT INTO pq_proposals (wallet_id, chain_id, kind, nonce, epoch, deadline, min_gas, target, value,
                               call_data, hashes, digest, description, proposed_by)
-    VALUES (p_wallet_id, p_chain_id, p_kind, p_nonce, p_epoch, p_deadline, p_target, p_value,
+    VALUES (p_wallet_id, p_chain_id, p_kind, p_nonce, p_epoch, p_deadline, p_min_gas, p_target, p_value,
             p_call_data, p_hashes, p_digest, p_description, p_signer)
     ON CONFLICT (wallet_id, digest) DO NOTHING
     RETURNING id INTO p_id;
@@ -2328,15 +2352,15 @@ $$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp;
 
 -- Never reachable between applying this file and roles.sql, even on a fresh
 -- database: the catalog revoke loop above runs before these are created.
-REVOKE ALL ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) FROM PUBLIC;
+REVOKE ALL ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, bigint, text, numeric, text, text[], text, text, text, text, int, text) FROM PUBLIC;
 REVOKE ALL ON FUNCTION put_pq_signature(uuid, text, text, int, text) FROM PUBLIC;
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
-    REVOKE ALL ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) FROM anon;
+    REVOKE ALL ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, bigint, text, numeric, text, text[], text, text, text, text, int, text) FROM anon;
     REVOKE ALL ON FUNCTION put_pq_signature(uuid, text, text, int, text) FROM anon;
   END IF;
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'proposal_writer') THEN
-    GRANT EXECUTE ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, text, numeric, text, text[], text, text, text, text, int, text) TO proposal_writer;
+    GRANT EXECUTE ON FUNCTION put_pq_proposal(uuid, int, text, int, int, bigint, bigint, text, numeric, text, text[], text, text, text, text, int, text) TO proposal_writer;
     GRANT EXECUTE ON FUNCTION put_pq_signature(uuid, text, text, int, text) TO proposal_writer;
   END IF;
 END $$;

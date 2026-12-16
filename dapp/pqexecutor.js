@@ -33,13 +33,13 @@
 
   const ABI = [
     'function configure(' + KEY_TUPLE + '[] keys, uint16 threshold, address[] ecdsaSigners, uint16 ecdsaThreshold)',
-    'function execute(address multisig, address target, uint256 value, bytes data, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
-    'function executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline)',
-    'function cancel(address multisig, bytes32[] hashes, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
-    'function cancelWallet(address multisig, bytes32[] txHashes, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
+    'function execute(address multisig, address target, uint256 value, bytes data, uint48 deadline, uint64 minGas, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
+    'function executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline, uint64 minGas)',
+    'function cancel(address multisig, bytes32[] hashes, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
+    'function cancelWallet(address multisig, bytes32[] txHashes, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa) returns (uint256)',
+    'function spent(address multisig, bytes32 digest) view returns (bool)',
     'function lockWallet(address multisig, bytes32[] txHashes, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
     'function lockSelf(bytes32[] txHashes)',
-    'function approveWallet(address multisig, bytes32 hash, bool ok, uint48 deadline, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
     'function deconfigure()',
     'function queuedUntil(address multisig, bytes32 hash) view returns (uint256)',
     'function approveEcdsa(address multisig, bytes32 hash, bool ok)',
@@ -53,19 +53,18 @@
     'function queued(address multisig, bytes32 hash) view returns (uint256)',
     'function isUsed(bytes32 id, uint256 index) view returns (bool)',
     'function keyId(address verifier, bytes publicKey) pure returns (bytes32)',
-    'function getExecuteHash(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline) view returns (bytes32)',
-    'function getCancelHash(address multisig, bytes32[] hashes, uint32 epoch) view returns (bytes32)',
-    'function getCancelWalletHash(address multisig, bytes32[] txHashes, uint32 epoch) view returns (bytes32)',
+    'function getExecuteHash(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline, uint64 minGas) view returns (bytes32)',
+    'function getCancelHash(address multisig, bytes32[] hashes, uint32 epoch, uint48 deadline) view returns (bytes32)',
+    'function getCancelWalletHash(address multisig, bytes32[] txHashes, uint32 epoch, uint48 deadline) view returns (bytes32)',
     'function getLockHash(address multisig, bytes32[] txHashes, uint32 epoch, uint48 deadline) view returns (bytes32)',
-    'function getApproveWalletHash(address multisig, bytes32 hash, bool ok, uint32 nonce, uint32 epoch, uint48 deadline) view returns (bytes32)',
     'event Configured(address indexed multisig, uint256 keys, uint16 threshold, uint32 epoch)',
     'event HybridConfigured(address indexed multisig, uint256 signers, uint16 ecdsaThreshold)',
     'event Executed(address indexed multisig, bytes32 indexed hash, uint32 nonce)',
-    'event Queued(address indexed multisig, bytes32 indexed hash, uint256 eta)',
+    'event Queued(address indexed multisig, bytes32 indexed hash, uint256 eta, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline, uint64 minGas)',
+    'event Revoked(address indexed multisig, bytes32 indexed hash)',
     'event Cancelled(address indexed multisig, bytes32 indexed hash)',
     'event WalletCancelled(address indexed multisig, bytes32 indexed txHash)',
     'event WalletLocked(address indexed multisig, uint256 ownersRemoved)',
-    'event WalletApproved(address indexed multisig, bytes32 indexed hash, bool ok)',
   ];
 
   // The wallet functions the plans call (src/Multisig.sol).
@@ -158,7 +157,8 @@
   }
 
   // Every digest carries the wallet's epoch (configs().epoch), which
-  // configure() bumps; execute also carries a deadline (unix seconds).
+  // configure() bumps, and a deadline (unix seconds). Execute also signs
+  // minGas: the gas its call must be given when submitted or released.
 
   /** { domain, types, primaryType, message } for PQExecutor.execute. */
   function executeTypedData(p) {
@@ -167,12 +167,12 @@
       types: { PQExecute: [
         { name: 'multisig', type: 'address' }, { name: 'target', type: 'address' },
         { name: 'value', type: 'uint256' }, { name: 'data', type: 'bytes' }, { name: 'nonce', type: 'uint32' },
-        { name: 'epoch', type: 'uint32' }, { name: 'deadline', type: 'uint48' },
+        { name: 'epoch', type: 'uint32' }, { name: 'deadline', type: 'uint48' }, { name: 'minGas', type: 'uint64' },
       ] },
       primaryType: 'PQExecute',
       message: {
         multisig: p.multisig, target: p.target, value: p.value, data: p.data,
-        nonce: p.nonce, epoch: p.epoch, deadline: p.deadline,
+        nonce: p.nonce, epoch: p.epoch, deadline: p.deadline, minGas: p.minGas || 0,
       },
     };
   }
@@ -183,9 +183,10 @@
       domain: domain(p.chainId, p.executor),
       types: { PQCancel: [
         { name: 'multisig', type: 'address' }, { name: 'hashes', type: 'bytes32[]' }, { name: 'epoch', type: 'uint32' },
+        { name: 'deadline', type: 'uint48' },
       ] },
       primaryType: 'PQCancel',
-      message: { multisig: p.multisig, hashes: p.hashes, epoch: p.epoch },
+      message: { multisig: p.multisig, hashes: p.hashes, epoch: p.epoch, deadline: p.deadline },
     };
   }
 
@@ -195,9 +196,10 @@
       domain: domain(p.chainId, p.executor),
       types: { PQCancelWallet: [
         { name: 'multisig', type: 'address' }, { name: 'txHashes', type: 'bytes32[]' }, { name: 'epoch', type: 'uint32' },
+        { name: 'deadline', type: 'uint48' },
       ] },
       primaryType: 'PQCancelWallet',
-      message: { multisig: p.multisig, txHashes: p.txHashes, epoch: p.epoch },
+      message: { multisig: p.multisig, txHashes: p.txHashes, epoch: p.epoch, deadline: p.deadline },
     };
   }
 
@@ -326,13 +328,16 @@
   // when the executor here has code there; until then this is inert.
   // Sepolia: deployed 2026-11-30, code hashes checked against this build.
   const DEPLOYMENTS = {
+    // Ethereum and Sepolia: the same PQExecutor and SLH-DSA verifier, at the
+    // same addresses (CREATE3), identical bytecode. SLH-DSA is the only scheme
+    // this interface offers.
+    1: {
+      executor: '0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416',
+      verifiers: { slhdsa: '0x837022dC1B516D91b3265b98E2d8aD4CF2d37b7a' },
+    },
     11155111: {
-      executor: '0x00000000b6283E903Fb49E8734609676d494c2cE',
-      verifiers: {
-        slhdsa: '0x5Ce3A739757323aF403Be00E0C574b9ecABcCD42',
-        wots: '0xFf4d11415B8040F965a70EDe921F50E3374640d5',
-        targetsum: '0xb0136049cEA46bD07333feeDC5a2f116cc5a4Cd4',
-      },
+      executor: '0x00000030d983b5fB0C3d5A5554C9Ae0E77D95416',
+      verifiers: { slhdsa: '0x837022dC1B516D91b3265b98E2d8aD4CF2d37b7a' },
     },
   };
 
@@ -429,10 +434,10 @@
       case 'execute':
         return executeTypedData({
           ...base, target: row.target, value: String(row.value), data: row.call_data,
-          nonce: Number(row.nonce), deadline: Number(row.deadline),
+          nonce: Number(row.nonce), deadline: Number(row.deadline), minGas: Number(row.min_gas || 0),
         });
-      case 'cancel': return cancelTypedData({ ...base, hashes: row.hashes });
-      case 'cancelWallet': return cancelWalletTypedData({ ...base, txHashes: row.hashes });
+      case 'cancel': return cancelTypedData({ ...base, hashes: row.hashes, deadline: Number(row.deadline) });
+      case 'cancelWallet': return cancelWalletTypedData({ ...base, txHashes: row.hashes, deadline: Number(row.deadline) });
       case 'lock': return lockTypedData({ ...base, txHashes: row.hashes || [], deadline: Number(row.deadline) });
       default: throw new Error('PQExec: unknown proposal kind');
     }
@@ -509,9 +514,9 @@
     const iface = new (ethers().Interface)(ABI);
     switch (row.kind) {
       case 'execute':
-        return iface.encodeFunctionData('execute', [multisig, row.target, String(row.value), row.call_data, Number(row.deadline), bundle.sigs, bundle.ecdsa]);
-      case 'cancel': return iface.encodeFunctionData('cancel', [multisig, row.hashes, bundle.sigs, bundle.ecdsa]);
-      case 'cancelWallet': return iface.encodeFunctionData('cancelWallet', [multisig, row.hashes, bundle.sigs, bundle.ecdsa]);
+        return iface.encodeFunctionData('execute', [multisig, row.target, String(row.value), row.call_data, Number(row.deadline), Number(row.min_gas || 0), bundle.sigs, bundle.ecdsa]);
+      case 'cancel': return iface.encodeFunctionData('cancel', [multisig, row.hashes, Number(row.deadline), bundle.sigs, bundle.ecdsa]);
+      case 'cancelWallet': return iface.encodeFunctionData('cancelWallet', [multisig, row.hashes, Number(row.deadline), bundle.sigs, bundle.ecdsa]);
       case 'lock': return iface.encodeFunctionData('lockWallet', [multisig, row.hashes || [], Number(row.deadline), bundle.sigs, bundle.ecdsa]);
       default: throw new Error('PQExec: unknown proposal kind');
     }
@@ -521,6 +526,7 @@
   function executeQueuedData(row, multisig) {
     return new (ethers().Interface)(ABI).encodeFunctionData('executeQueued', [
       multisig, row.target, String(row.value), row.call_data, Number(row.nonce), Number(row.epoch), Number(row.deadline),
+      Number(row.min_gas || 0),
     ]);
   }
 

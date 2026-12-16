@@ -123,6 +123,15 @@ uint256 internal constant PATH_OFFSET = 0x860
 
 
 ## Functions
+### validKey
+
+96 bytes: seed, root, and a tree height of at most MAX_HEIGHT.
+
+
+```solidity
+function validKey(bytes calldata publicKey) external pure returns (bool);
+```
+
 ### verify
 
 

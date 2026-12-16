@@ -47,6 +47,26 @@ uint256 public constant SIGNATURE_BYTES = 7856
 
 
 ## Functions
+### constructor
+
+Refuses to deploy where SHA-256 is not the real precompile: on a
+chain where a call to 0x02 succeeds but returns nothing, every hash
+would be a no-op and any signature would verify. The assembly checks
+each call's return length too; this known answer also covers the
+builtin `sha256` used for the message hash.
+
+
+```solidity
+constructor() ;
+```
+
+### validKey
+
+
+```solidity
+function validKey(bytes calldata publicKey) external pure returns (bool);
+```
+
 ### verify
 
 
