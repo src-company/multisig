@@ -182,11 +182,14 @@ test('the upgrade waits for every owner and uses only verified keys', () => {
   assert.throws(() => PQExec.upgradeFromRegistry({ ...base, deployment: null, rows: [] }), /not offered/);
 });
 
-test('post-quantum is live on Sepolia and inert where the executor is not deployed', () => {
-  const d = PQExec.deployment(11155111);
-  assert.strictEqual(d.executor, '0x00000000b6283E903Fb49E8734609676d494c2cE');
-  assert.ok(d.verifiers.slhdsa && d.verifiers.wots && d.verifiers.targetsum);
-  assert.strictEqual(PQExec.deployment(1), null);
+test('post-quantum is live on Ethereum and inert where the executor is not deployed', () => {
+  const d = PQExec.deployment(1);
+  assert.strictEqual(d.executor, '0x00000000007760c588F58732769806Da7de8a1EF');
+  // Stateless only: stateful keys are unsafe under this executor's burn scope.
+  assert.deepStrictEqual(Object.keys(d.verifiers), ['slhdsa']);
+  // Sepolia holds the previous executor, whose signed messages differ: not offered.
+  assert.strictEqual(PQExec.deployment(11155111), null);
+  assert.strictEqual(PQExec.deployment(8453), null);
 });
 
 // ── operating a locked wallet ────────────────────────────────────────────

@@ -157,12 +157,14 @@ while the balance is zero. Tokens are not swept.
 
 ## PQExecutor
 
-> **Experimental, Sepolia only.** Deployed on Sepolia at
-> `0x00000000b6283E903Fb49E8734609676d494c2cE`. It is the post-quantum executor going
-> forward. It succeeds `HashSigExecutor` (below). The findings of two external
-> reviews are addressed: [round 1](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-hashsig.md)
-> on `HashSigExecutor`, and [round 2](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-pq-round2.md)
-> on this module.
+> **Experimental.** Live on Ethereum mainnet at
+> `0x00000000007760c588F58732769806Da7de8a1EF`. It succeeds `HashSigExecutor`
+> (below), and its external reviews are addressed:
+> [round 1](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-hashsig.md),
+> [round 2](https://github.com/src-company/multisig/blob/main/audit/report-leftclaw-pq-round2.md) and
+> [round 3 (Claude Mythos 5.2)](https://github.com/src-company/multisig/blob/main/audit/report-mythos-pq-round3.md).
+> The reviews are AI pipelines reading the code: there is no formal
+> verification yet.
 
 One executor for every post-quantum signature scheme. Each key names a
 **verifier contract** and its public-key bytes, so one wallet can mix schemes.
@@ -223,8 +225,8 @@ anything for a stateless key.
   code changes stops verifying. Use immutable, non-proxy verifiers.
 - **well-formed keys.** The verifier's `validKey` must accept each public key,
   so a key no signature could match is refused at configure rather than found
-  after a lockdown. One-time indexes burn per public key (`isUsed` takes
-  `keccak256(publicKey)`), whichever verifier copy names it.
+  after a lockdown. One-time indexes burn per (verifier, public key), so only
+  signatures a key's own verifier accepts can use them up.
 
 ### How it fits the wallet
 
@@ -328,12 +330,26 @@ key needs protecting.
 The script refuses mainnet unless `ALLOW_MAINNET=true`, and is tested against
 CreateX's real bytecode (`test/DeployPQ.t.sol`).
 
-| Sepolia | Address |
+| Ethereum mainnet | Address |
 |---|---|
-| `PQExecutor` | `0x00000000b6283E903Fb49E8734609676d494c2cE` |
-| `SlhDsaSha2_128sVerifier` | `0x5Ce3A739757323aF403Be00E0C574b9ecABcCD42` |
-| `WotsXmssVerifier` | `0xFf4d11415B8040F965a70EDe921F50E3374640d5` |
-| `TargetSumXmssVerifier` | `0xb0136049cEA46bD07333feeDC5a2f116cc5a4Cd4` |
+| `PQExecutor` | `0x00000000007760c588F58732769806Da7de8a1EF` |
+| `SlhDsaSha2_128sVerifier` | `0x837022dC1B516D91b3265b98E2d8aD4CF2d37b7a` |
+| `WotsXmssVerifier` | `0x6C95b0D1858c5E04AeeFB96dc9C7a52Ec0680Bc0` |
+| `TargetSumXmssVerifier` | `0xeaBE30C865cb7AEE3DF86fc5e28af9ac5F7bAD29` |
+
+All four are verified on Etherscan and Sourcify (exact match), built with solc
+0.8.39 and 9,999,999 optimizer runs (`FOUNDRY_PROFILE=pq`). The executor sits at
+a tokenized CREATE3 vanity address (deployed through the market's `deploy`);
+the verifiers went through CreateX with salts bound to the deployer.
+
+> **Use SLH-DSA keys only with this deployment.** It burns one-time indexes per
+> public key, whatever verifier names the key, so anyone can register a
+> stateful key's public bytes under a verifier of their own and burn its
+> indexes, freezing a wallet that depends on it. Do not configure WOTS or
+> target-sum keys here. SLH-DSA is stateless and unaffected.
+
+Sepolia still holds the previous executor (v1, `0x00000000b628…c2cE`), whose
+signed messages differ from v2's, so the app does not offer it there.
 
 Sepolia now charges far more for new state than Foundry's local EVM does,
 about 1,600 gas per deployed byte. `forge script`'s gas limits come out too

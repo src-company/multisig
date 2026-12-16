@@ -343,9 +343,9 @@ contract PQExecutorTest is Test {
         pq.execute(address(w), address(sink), 1, "", FOREVER, 0, _two(d, 0, 0, 1, 0), "");
         assertEq(address(sink).balance, 1);
         PQExecutor.Key[] memory ks = pq.getKeys(address(w));
-        assertTrue(pq.isUsed(keccak256(ks[0].publicKey), 0));
-        assertTrue(pq.isUsed(keccak256(ks[1].publicKey), 0));
-        assertFalse(pq.isUsed(keccak256(ks[2].publicKey), 0));
+        assertTrue(pq.isUsed(ks[0].id, 0));
+        assertTrue(pq.isUsed(ks[1].id, 0));
+        assertFalse(pq.isUsed(ks[2].id, 0));
         assertEq(ks[0].id, pq.keyId(address(wots), inputs[0].publicKey));
     }
 
@@ -393,7 +393,7 @@ contract PQExecutorTest is Test {
         s[1].signature[100] = bytes1(uint8(s[1].signature[100]) ^ 1);
         vm.expectRevert(PQExecutor.InvalidSig.selector);
         pq.execute(address(w), address(sink), 1, "", FOREVER, 0, s, "");
-        assertFalse(pq.isUsed(keccak256(pq.getKeys(address(w))[0].publicKey), 0));
+        assertFalse(pq.isUsed(pq.getKeys(address(w))[0].id, 0));
     }
 
     /// @dev The burn is the executor's: a verifier that always names index 5
@@ -619,7 +619,7 @@ contract PQExecutorTest is Test {
             address(w), _one(h), FOREVER, _two(pq.getCancelHash(address(w), _one(h), e, FOREVER), 0, 4, 1, 4), ""
         );
         assertEq(n, 0);
-        assertTrue(pq.isUsed(keccak256(pq.getKeys(address(w))[0].publicKey), 4));
+        assertTrue(pq.isUsed(pq.getKeys(address(w))[0].id, 4));
     }
 
     /// @dev Audit H-1: many owner-queued wallet entries, one bundle.
@@ -1233,22 +1233,23 @@ contract PQExecutorTest is Test {
         pq.configure(k, 1, none, 0); // a well-formed key is accepted
     }
 
-    /// One-time indexes burn per public key, whatever verifier copy names it.
-    function test_mythos_burnSharedAcrossVerifierCopies() public {
-        WotsXmssVerifierTwin twin = new WotsXmssVerifierTwin();
-        PQExecutor.KeyInput[] memory a = new PQExecutor.KeyInput[](1);
-        a[0] = inputs[0];
-        Multisig wa = _deployWith(a, 1, 0);
-        PQExecutor.KeyInput[] memory b = new PQExecutor.KeyInput[](1);
-        b[0] = PQExecutor.KeyInput(address(twin), inputs[0].publicKey);
-        Multisig wb = _deployWith(b, 1, 0);
+    /// A stranger registering a victim's public key under a verifier of their
+    /// own must not be able to burn the victim's one-time indexes.
+    function test_strangerCannotBurnAnotherKeysIndexes() public {
+        PQExecutor.KeyInput[] memory k = new PQExecutor.KeyInput[](1);
+        k[0] = inputs[0];
+        Multisig victim = _deployWith(k, 1, 0);
+        bytes32 victimId = pq.getKeys(address(victim))[0].id;
+        k[0].verifier = address(new MockFixedIndexVerifier()); // accepts anything, as index 5
+        Multisig attacker = _deployWith(k, 1, 0);
         PQExecutor.Sig[] memory s = new PQExecutor.Sig[](1);
-        s[0] = _wotsSig(0, 0, _digest(wa, address(sink), 1, ""));
-        pq.execute(address(wa), address(sink), 1, "", FOREVER, 0, s, "");
-        assertTrue(pq.isUsed(keccak256(inputs[0].publicKey), 0));
-        s[0] = _wotsSig(0, 0, _digest(wb, address(sink), 1, ""));
-        vm.expectRevert(PQExecutor.OneTimeUsed.selector);
-        pq.execute(address(wb), address(sink), 1, "", FOREVER, 0, s, "");
+        s[0] = PQExecutor.Sig(0, hex"01");
+        pq.execute(address(attacker), address(sink), 0, "", FOREVER, 0, s, "");
+        assertTrue(pq.isUsed(pq.getKeys(address(attacker))[0].id, 5));
+        assertFalse(pq.isUsed(victimId, 5), "the victim's index is untouched");
+        s[0] = _wotsSig(0, 5, _digest(victim, address(sink), 1, ""));
+        pq.execute(address(victim), address(sink), 1, "", FOREVER, 0, s, "");
+        assertEq(address(sink).balance, 1);
     }
 
     /// The lock reads the wallet back and refuses a result that is not locked.

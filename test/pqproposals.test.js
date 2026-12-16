@@ -27,7 +27,7 @@ for (const f of ['ethers.slim.min.js', 'hashsig.js', 'pqexecutor.js']) {
 }
 const { PQExec } = sandbox;
 
-const CHAIN = 11155111;
+const CHAIN = 1;
 const EXECUTOR = DEFAULT_PQ_EXECUTORS[CHAIN]; // checksummed, as a client would pass it
 const WALLET_ID = '11111111-1111-4111-8111-111111111111';
 const PROPOSAL_ID = '22222222-2222-4222-8222-222222222222';
@@ -153,7 +153,7 @@ test('the service digest equals dapp/pqexecutor.js for all four kinds', () => {
 test('the digest binds chain, executor and wallet', () => {
   const f = FIELDS.lock;
   const d = pqDigest(f, CHAIN, EXECUTOR, VAULT);
-  assert.notEqual(d, pqDigest(f, 1, EXECUTOR, VAULT));
+  assert.notEqual(d, pqDigest(f, 11155111, EXECUTOR, VAULT));
   assert.notEqual(d, pqDigest(f, CHAIN, VERIFIER_A, VAULT));
   assert.notEqual(d, pqDigest(f, CHAIN, EXECUTOR, TARGET));
 });
@@ -259,7 +259,7 @@ test('a wallet whose executor is not the configured PQExecutor is refused', asyn
   }
   // A chain with no configured executor is refused before any chain read.
   let read = false;
-  const other = backend({ getWallet: async () => ({ chain_id: 1, address: VAULT }), readPQState: async () => { read = true; } });
+  const other = backend({ getWallet: async () => ({ chain_id: 11155111, address: VAULT }), readPQState: async () => { read = true; } });
   assert.equal((await request(body(f, pqSig()), other)).status, 403);
   assert.equal(read, false);
   // An operator-configured map is honoured.
@@ -517,7 +517,7 @@ test('readPQState reads executor, configs and keys at one block from the configu
   assert.equal(await readIsEcdsaSigner(CHAIN, EXECUTOR, VAULT, address(1n), '0x99'), true);
   assert.equal(deps.pqExecutors, DEFAULT_PQ_EXECUTORS);
   // An unsupported chain is refused.
-  await assert.rejects(readPQState(1, VAULT, EXECUTOR), /Unsupported chain/);
+  await assert.rejects(readPQState(999, VAULT, EXECUTOR), /Unsupported chain/);
 });
 
 test('both writes reach their RPC with a proposal_writer token', async () => {

@@ -52,7 +52,7 @@
     'function getEcdsaSigners(address multisig) view returns (address[])',
     'function isEcdsaSigner(address multisig, address signer) view returns (bool)',
     'function queued(address multisig, bytes32 hash) view returns (uint256)',
-    'function isUsed(bytes32 burnKey, uint256 index) view returns (bool)',
+    'function isUsed(bytes32 id, uint256 index) view returns (bool)',
     'function keyId(address verifier, bytes publicKey) pure returns (bytes32)',
     'function getExecuteHash(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline, uint64 minGas) view returns (bytes32)',
     'function getCancelHash(address multisig, bytes32[] hashes, uint32 epoch, uint48 deadline) view returns (bytes32)',
@@ -331,8 +331,20 @@
   // when the executor here has code there; until then this is inert.
   // Sepolia: deployed 2026-11-30, code hashes checked against this build.
   const DEPLOYMENTS = {
+    // Ethereum mainnet: PQExecutor v2, deployed 2026-12-16 through a tokenized
+    // CREATE3 vanity address; verifiers through CreateX. Sourcify exact match.
+    1: {
+      executor: '0x00000000007760c588F58732769806Da7de8a1EF',
+      // SLH-DSA only. This executor burns one-time indexes per public key, so
+      // anyone can burn a stateful key's indexes through a verifier of their
+      // own: the WOTS and target-sum verifiers must not be used with it.
+      verifiers: { slhdsa: '0x837022dC1B516D91b3265b98E2d8aD4CF2d37b7a' },
+    },
+    // Sepolia holds the previous executor (v1), whose signed messages differ
+    // from v2's, so it is not offered: a vault created there would be signed
+    // for the wrong contract. Redeploy v2 here to bring Sepolia back.
     11155111: {
-      executor: '0x00000000b6283E903Fb49E8734609676d494c2cE',
+      executor: null,
       verifiers: {
         slhdsa: '0x5Ce3A739757323aF403Be00E0C574b9ecABcCD42',
         wots: '0xFf4d11415B8040F965a70EDe921F50E3374640d5',

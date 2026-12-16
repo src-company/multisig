@@ -315,9 +315,9 @@ which routes the deployment through
 [`createWithCalls()`](../protocol/deployment.md#deploying-with-module-setup) to call
 `enableForward(true)` on the `TimelockExecutor` as a post-init step.
 
-## Post-quantum (experimental, testnets)
+## Post-quantum (experimental)
 
-On testnets, Admin has a **QUANTUM** tab for moving a vault to
+On Ethereum, Admin has a **QUANTUM** tab for moving a vault to
 [`PQExecutor`](../protocol/modules.md#pqexecutor), the hash-based (post-quantum)
 executor. The tab loads its scripts only when opened (`hashsig.js`, the
 vendored SLH-DSA bundle and `pqexecutor.js`). It does nothing on a chain until
@@ -388,7 +388,7 @@ operate it.
 
 ### Creating a quantum-safe vault
 
-On a testnet, Create has a **QUANTUM-SAFE** option. With it enabled:
+On Ethereum, Create has a **QUANTUM-SAFE** option. With it enabled:
 
 - **Keys.** Each owner needs a post-quantum public key.
   - Your own comes from this browser: **CREATE MY POST-QUANTUM KEY** makes a
@@ -401,7 +401,7 @@ On a testnet, Create has a **QUANTUM-SAFE** option. With it enabled:
   - the owners' keys;
   - the form's threshold;
   - hybrid mode, with the form's owners as the wallet signers.
-- **Single chain.** It deploys to one testnet. Cloning and the instant-execution
+- **Single chain.** It deploys to one chain, where PQExecutor is live. Cloning and the instant-execution
   path are turned off.
 - **Checks.** Before signing, the app checks that the executor and the SLH-DSA
   verifier have code on the chain, that every owner has a well-formed key, and

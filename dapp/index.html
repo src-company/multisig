@@ -8375,14 +8375,14 @@ function renderCreatePQ(c){
   if(!PQ_EXECUTOR_BY_CHAIN[n.id]) {
     if(pqIdx < 0) return '';
     return `<div class="pq-card pq-off"><div class="pq-head">
-      <span class="lbl" style="margin:0">QUANTUM-SAFE <span class="pq-chip">SEPOLIA ONLY</span></span>
-      <button class="link-btn" onclick="S.cf.net=${pqIdx};S.cf.netPicked=true;S.cf.clone=[];render()">USE SEPOLIA &rarr;</button>
+      <span class="lbl" style="margin:0">QUANTUM-SAFE <span class="pq-chip">${esc(NETS[pqIdx].name.toUpperCase())} ONLY</span></span>
+      <button class="link-btn" onclick="S.cf.net=${pqIdx};S.cf.netPicked=true;S.cf.clone=[];render()">USE ${esc(NETS[pqIdx].name.toUpperCase())} &rarr;</button>
     </div></div>`;
   }
   const you = getYou();
   const pending = you ? pqPendingKey(n.id, you) : null;
   const head = `<div class="pq-head">
-      <span class="lbl" style="margin:0">QUANTUM-SAFE <span class="pq-chip">SEPOLIA ONLY</span> <span class="pq-chip">EXPERIMENTAL</span></span>
+      <span class="lbl" style="margin:0">QUANTUM-SAFE <span class="pq-chip">${esc(n.name.toUpperCase())} ONLY</span> <span class="pq-chip">EXPERIMENTAL</span></span>
       <button class="btn ${c.pq?"btn-fill":"btn-outline"} btn-sm" aria-pressed="${!!c.pq}" onclick="S.cf.pq=!S.cf.pq;if(S.cf.pq){S.cf.clone=[];S.cf.fastPath=false}render()">${c.pq?"ENABLED":"ENABLE"}</button>
     </div>
     <div class="pq-desc">Hash-based signing (SLH-DSA, FIPS 205) through PQExecutor, in hybrid mode: every action needs the owners' post-quantum keys and their wallets.</div>`;
@@ -8420,7 +8420,7 @@ function renderCreatePQ(c){
     ${mine}
     ${rows ? `<div class="pq-sub" style="margin-top:16px">OWNER KEYS</div>${rows}` : ''}
     <ul class="pq-notes">
-      <li>Born locked down: PQExecutor is the vault's only owner. Deploys to Sepolia only.</li>
+      <li>Born locked down: PQExecutor is the vault's only owner. Deploys to this chain only.</li>
       <li>Co-owners load the vault by its address, then Admin &rarr; Quantum &rarr; Adopt.</li>
       <li>Every owner should export a key backup. Without the key in a browser, that owner cannot sign.</li>
     </ul></div>`;
@@ -8593,7 +8593,7 @@ ${/* The same dot the dashboard strip carries. Admin was the one place in the ap
   </div></div>
   <div class="admin-note">${pqLocked?"LOCKED DOWN TO PQEXECUTOR: EVERY CHANGE IS A POST-QUANTUM PROPOSAL IN QUANTUM (TARGET THE VAULT ITSELF FOR POLICY CHANGES)":"CHANGES REQUIRE MULTISIG APPROVAL"}</div>
   <div class="admin-tabs">
-    ${["POLICY","OWNERS","HISTORY",...(pqTestnet(S.chainId)?["QUANTUM"]:[])].map(t=>`<button class="admin-tab${tab===t?" on":""}"${tab===t?' aria-current="true"':''} onclick="S.adminTab='${t}';S.adminTabPicked=true;render()">${t}</button>`).join("")}
+    ${["POLICY","OWNERS","HISTORY",...(pqChain(S.chainId)?["QUANTUM"]:[])].map(t=>`<button class="admin-tab${tab===t?" on":""}"${tab===t?' aria-current="true"':''} onclick="S.adminTab='${t}';S.adminTabPicked=true;render()">${t}</button>`).join("")}
   </div>
   ${tab==="POLICY"?`
     <label class="lbl" for="admin-vault-name">VAULT NAME</label>
@@ -8658,7 +8658,7 @@ ${/* Stated for whatever is currently picked, changed or not — the same rule t
         <button class="btn ${v.fastPath?"btn-fill":"btn-outline"}" style="font-size:10px;padding:0 20px" aria-pressed="${!!v.fastPath}" onclick="doAdminPropose('enableForward')">${v.fastPath?"PROPOSE DISABLE":"PROPOSE ENABLE"}</button>
       </div>`:""}
     </div>
-  `:tab==="QUANTUM"&&pqTestnet(S.chainId)?renderPQ(v,mob):tab==="OWNERS"?`<div>
+  `:tab==="QUANTUM"&&pqChain(S.chainId)?renderPQ(v,mob):tab==="OWNERS"?`<div>
     ${(()=>{const pc=pendingPolicyChanges(v);return pc.length?`<div class="policy-warn">${pc.length} OWNER/THRESHOLD CHANGE${pc.length>1?"S":""} PENDING (#${pc.map(p=>p.nonce).join(", #")}) &middot; changes execute in order, so a new one here may need re-creating if the owner set shifts first</div>`:''})()}
 ${/* Two columns, and until now nothing said the right one was editable. Every
        input in this app is a bare bottom rule, which reads as a field when it is
@@ -11197,7 +11197,7 @@ async function dbWriteMetadata(v, kind, subject, value) {
 }
 
 // ── POST-QUANTUM (PQExecutor) ─────────────────────────────────────
-// Experimental and testnet-only. The QUANTUM admin tab is offered on testnets,
+// Experimental. The QUANTUM admin tab is offered on chains where PQExecutor is deployed,
 // and loads the post-quantum scripts (hashsig.js, the vendored SLH-DSA bundle,
 // pqexecutor.js) only when opened. Whether anything is actually offered is
 // decided by pqexecutor.js's deployment table: until PQExecutor is deployed on
@@ -11214,7 +11214,7 @@ const PQ_SCRIPTS = ['./hashsig.js', './slhdsa.min.js', './pqexecutor.js'];
 // PQExecutor's address per chain, for routing the screens without loading
 // pqexecutor.js first. It must equal PQExec.DEPLOYMENTS (a test pins the two);
 // everything that signs or submits still goes through PQExec.deployment().
-const PQ_EXECUTOR_BY_CHAIN = { 11155111: '0x00000000b6283e903fb49e8734609676d494c2ce' };
+const PQ_EXECUTOR_BY_CHAIN = { 1: '0x00000000007760c588f58732769806da7de8a1ef' };
 // A vault locked down to PQExecutor: its executor, and its only owner. Such a
 // vault acts only through post-quantum proposals (Admin → QUANTUM).
 function pqLockedVault(v) {
@@ -11246,9 +11246,10 @@ function loadPQ() {
   return _pqLoadPromise;
 }
 
-function pqTestnet(chainId) {
-  const n = NETS.find(x => x.id === Number(chainId));
-  return !!(n && n.test);
+// A chain this interface offers post-quantum features on: one where PQExecutor
+// is deployed (PQ_EXECUTOR_BY_CHAIN, which a test pins to pqexecutor.js).
+function pqChain(chainId) {
+  return !!PQ_EXECUTOR_BY_CHAIN[Number(chainId)];
 }
 
 // Where this browser keeps an owner's post-quantum key for a vault. SLH-DSA is
@@ -11859,7 +11860,7 @@ function renderPQ(v, mob) {
   if (st.loading) return '<div class="admin-note">LOADING POST-QUANTUM…</div>';
   if (st.error) return `<div class="admin-note">POST-QUANTUM UNAVAILABLE: ${esc(st.error)}</div>`;
   const dep = st.dep;
-  const intro = '<div class="admin-note">EXPERIMENTAL · TESTNET ONLY · HASH-BASED (POST-QUANTUM) SIGNING THROUGH PQEXECUTOR</div>';
+  const intro = '<div class="admin-note">EXPERIMENTAL · HASH-BASED (POST-QUANTUM) SIGNING THROUGH PQEXECUTOR · AI-REVIEWED, NOT FORMALLY VERIFIED</div>';
   if (!dep) return intro + '<div class="admin-note">PQEXECUTOR IS NOT DEPLOYED ON THIS CHAIN YET.</div>';
   const you = getYou();
   const owners = v.loadedOwners && v.loadedOwners.length ? v.loadedOwners : v.owners.map(o => o.addr);
@@ -13685,7 +13686,7 @@ async function prodDeploy() {
   // owner the executor, threshold 1 — with configure() as an init call.
   let pqCtx = null;
   if(c.pq) {
-    if(chains.length !== 1 || !chains[0].test) { flash('A QUANTUM-SAFE VAULT DEPLOYS TO ONE TESTNET'); return; }
+    if(chains.length !== 1 || !PQ_EXECUTOR_BY_CHAIN[chains[0].id]) { flash('A QUANTUM-SAFE VAULT DEPLOYS TO ONE CHAIN WHERE PQEXECUTOR IS LIVE'); return; }
     try { await loadPQ(); } catch(e) { flash(e.message); return; }
     const dep = window.PQExec.deployment(chains[0].id);
     if(!dep) { flash('PQEXECUTOR IS NOT DEPLOYED ON THIS CHAIN YET'); return; }

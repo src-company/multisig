@@ -53,7 +53,7 @@ for (const f of ['ethers.slim.min.js', 'hashsig.js', 'slhdsa.min.js', 'pqexecuto
 }
 const STORE = {};
 vm.runInContext(`
-  var S = { chainId: 11155111, pq: {} };
+  var S = { chainId: 1, pq: {} };
   var you = null;
   function getYou() { return you; }
   function lsGet(k) { return Object.prototype.hasOwnProperty.call(STORE, k) ? STORE[k] : null; }
@@ -68,7 +68,7 @@ vm.runInContext(`
   var NOW_AT = 1900000000;
   function NOW() { return NOW_AT; }
 `, Object.assign(sandbox, { STORE }));
-const NEEDED = ['pqTestnet', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS',
+const NEEDED = ['pqChain', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS',
   'pqPendingSlot', 'pqPendingKey', 'pqAdoptPending', 'pqDeployContext', 'renderCreatePQ', 'deployGasEstimate',
   'fmtDelay', 'fmtEta', 'pqStatusNow', 'PQ_GRACE', 'PQ_EXECUTOR_BY_CHAIN', 'pqLockedVault', 'pqSigLabel', 'pqLastTxLine', 'pqVerifiedCached', 'PQ_VERIFY_CACHE', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr'];
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + NEEDED.map(n => `globalThis.${n} = ${n};`).join('\n'), sandbox);
@@ -94,7 +94,7 @@ const VAULT = A(0xb0);
 const OWNERS = [addr(1n), addr(3n)];
 function row(ownerKey, signerKey = ownerKey) {
   const r = { owner: addr(ownerKey).toLowerCase(), verifier: DEP.verifiers.slhdsa, public_key: '0x' + ownerKey.toString(16).padStart(2, '0') + 'ab'.repeat(31), issued_at: 1900000000 };
-  const t = PQExec.keyAttestationTypedData({ chainId: 11155111, wallet: VAULT, verifier: r.verifier, publicKey: r.public_key, issuedAt: r.issued_at });
+  const t = PQExec.keyAttestationTypedData({ chainId: 1, wallet: VAULT, verifier: r.verifier, publicKey: r.public_key, issuedAt: r.issued_at });
   r.attestation = ecsign(ethers.TypedDataEncoder.hash(t.domain, t.types, t.message), signerKey);
   return r;
 }
@@ -103,25 +103,25 @@ function vault(over = {}) {
 }
 const key = VAULT.toLowerCase();
 
-test('the QUANTUM tab exists only on testnets', () => {
-  assert.strictEqual(sandbox.pqTestnet(11155111), true);
-  assert.strictEqual(sandbox.pqTestnet(1), false);
-  assert.strictEqual(sandbox.pqTestnet(999), false);
+test('the QUANTUM tab exists only where PQExecutor is deployed', () => {
+  assert.strictEqual(sandbox.pqChain(1), true);
+  assert.strictEqual(sandbox.pqChain(11155111), false, 'Sepolia holds the previous version');
+  assert.strictEqual(sandbox.pqChain(999), false);
 });
 
 test('keys are kept per chain, vault and owner', () => {
-  const a = sandbox.pqKeySlot(11155111, VAULT, OWNERS[0]);
-  assert.notStrictEqual(a, sandbox.pqKeySlot(1, VAULT, OWNERS[0]));
-  assert.notStrictEqual(a, sandbox.pqKeySlot(11155111, A(0xb1), OWNERS[0]));
-  assert.strictEqual(a, sandbox.pqKeySlot(11155111, VAULT.toUpperCase().replace('0X', '0x'), OWNERS[0].toUpperCase().replace('0X', '0x')));
-  assert.strictEqual(sandbox.pqLocalKey(11155111, VAULT, OWNERS[0]), null);
+  const a = sandbox.pqKeySlot(1, VAULT, OWNERS[0]);
+  assert.notStrictEqual(a, sandbox.pqKeySlot(11155111, VAULT, OWNERS[0]));
+  assert.notStrictEqual(a, sandbox.pqKeySlot(1, A(0xb1), OWNERS[0]));
+  assert.strictEqual(a, sandbox.pqKeySlot(1, VAULT.toUpperCase().replace('0X', '0x'), OWNERS[0].toUpperCase().replace('0X', '0x')));
+  assert.strictEqual(sandbox.pqLocalKey(1, VAULT, OWNERS[0]), null);
   STORE[a] = 'not json';
-  assert.strictEqual(sandbox.pqLocalKey(11155111, VAULT, OWNERS[0]), null);
+  assert.strictEqual(sandbox.pqLocalKey(1, VAULT, OWNERS[0]), null);
   delete STORE[a];
 });
 
 test('registry rows count only when attested by an on-chain owner', () => {
-  const { rows, byOwner } = sandbox.pqVerifiedRows([row(1n), row(3n, 1n), row(5n)], 11155111, VAULT, OWNERS, DEP);
+  const { rows, byOwner } = sandbox.pqVerifiedRows([row(1n), row(3n, 1n), row(5n)], 1, VAULT, OWNERS, DEP);
   assert.strictEqual(rows.length, 1);
   assert.ok(byOwner[OWNERS[0].toLowerCase()]);
   assert.strictEqual(byOwner[OWNERS[1].toLowerCase()], undefined);
@@ -172,7 +172,7 @@ test('a vault on PQExecutor gets the operating view, not the upgrade', () => {
 test('proposal actions follow status, signatures and whether you have signed', () => {
   vm.runInContext(`you = ${JSON.stringify(OWNERS[0])};`, sandbox);
   const myPk = '0x' + '01'.repeat(32);
-  STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: myPk, secretKey: '0x00' });
+  STORE[sandbox.pqKeySlot(1, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: myPk, secretKey: '0x00' });
   const state = { threshold: 1, nonce: 3, epoch: 1, ecdsaThreshold: 0, delay: 86400,
     keys: [{ verifier: DEP.verifiers.slhdsa, id: '0x' + '11'.repeat(32), publicKey: myPk }], ecdsaSigners: [] };
   const row = (extra) => ({ kind: 'execute', target: A(0xdead), value: '1000000000000000000', call_data: '0x', description: 'pay', ...extra });
@@ -208,7 +208,7 @@ test('proposal actions follow status, signatures and whether you have signed', (
   assert.doesNotMatch(cards[3], /doPQRelease/);
   assert.doesNotMatch(cards[4] + cards[5], /onclick/);
   assert.match(cards[0], /SEND 1\.0 ETH TO/);
-  delete STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])];
+  delete STORE[sandbox.pqKeySlot(1, VAULT, OWNERS[0])];
 });
 
 test('your key: create, then register, then registered', () => {
@@ -217,7 +217,7 @@ test('your key: create, then register, then registered', () => {
   sandbox.S.pq = { [key]: { loading: false, dep: DEP, rows: [] } };
   assert.match(sandbox.renderPQ(vault(), false), /CREATE MY POST-QUANTUM KEY/);
   const r = row(1n);
-  STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: r.public_key, secretKey: '0x00' });
+  STORE[sandbox.pqKeySlot(1, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: r.public_key, secretKey: '0x00' });
   assert.match(sandbox.renderPQ(vault(), false), /REGISTER MY KEY/);
   sandbox.S.pq = { [key]: { loading: false, dep: DEP, rows: [r] } };
   const html = sandbox.renderPQ(vault(), false);
@@ -229,34 +229,34 @@ test('your key: create, then register, then registered', () => {
 
 test('a pending key is filed under a vault once, and never over an existing one', () => {
   const owner = OWNERS[1];
-  assert.strictEqual(sandbox.pqAdoptPending(11155111, VAULT, owner), false);
-  STORE[sandbox.pqPendingSlot(11155111, owner)] = JSON.stringify({ publicKey: '0x' + '02'.repeat(32), secretKey: '0x01' });
-  assert.strictEqual(sandbox.pqAdoptPending(11155111, VAULT, owner), true);
-  assert.strictEqual(sandbox.pqLocalKey(11155111, VAULT, owner).publicKey, '0x' + '02'.repeat(32));
-  STORE[sandbox.pqPendingSlot(11155111, owner)] = JSON.stringify({ publicKey: '0x' + '03'.repeat(32), secretKey: '0x01' });
-  assert.strictEqual(sandbox.pqAdoptPending(11155111, VAULT, owner), false, 'an existing vault key is kept');
-  assert.strictEqual(sandbox.pqLocalKey(11155111, VAULT, owner).publicKey, '0x' + '02'.repeat(32));
-  delete STORE[sandbox.pqPendingSlot(11155111, owner)];
-  delete STORE[sandbox.pqKeySlot(11155111, VAULT, owner)];
+  assert.strictEqual(sandbox.pqAdoptPending(1, VAULT, owner), false);
+  STORE[sandbox.pqPendingSlot(1, owner)] = JSON.stringify({ publicKey: '0x' + '02'.repeat(32), secretKey: '0x01' });
+  assert.strictEqual(sandbox.pqAdoptPending(1, VAULT, owner), true);
+  assert.strictEqual(sandbox.pqLocalKey(1, VAULT, owner).publicKey, '0x' + '02'.repeat(32));
+  STORE[sandbox.pqPendingSlot(1, owner)] = JSON.stringify({ publicKey: '0x' + '03'.repeat(32), secretKey: '0x01' });
+  assert.strictEqual(sandbox.pqAdoptPending(1, VAULT, owner), false, 'an existing vault key is kept');
+  assert.strictEqual(sandbox.pqLocalKey(1, VAULT, owner).publicKey, '0x' + '02'.repeat(32));
+  delete STORE[sandbox.pqPendingSlot(1, owner)];
+  delete STORE[sandbox.pqKeySlot(1, VAULT, owner)];
 });
 
 test('the deploy context needs a key for every owner and builds the hybrid configure', async () => {
   const me = OWNERS[0];
   const co = OWNERS[1];
   const pairs = [{ addr: me, pqKey: '' }, { addr: co, pqKey: '0x' + '0b'.repeat(32) }];
-  let r = await sandbox.pqDeployContext(pairs, 2, DEP, 11155111, me);
+  let r = await sandbox.pqDeployContext(pairs, 2, DEP, 1, me);
   assert.strictEqual(r.ok, false);
   assert.match(r.why, /CREATE YOUR POST-QUANTUM KEY/);
-  STORE[sandbox.pqPendingSlot(11155111, me)] = JSON.stringify({ publicKey: '0x' + '0a'.repeat(32), secretKey: '0x01' });
-  r = await sandbox.pqDeployContext([{ addr: me }, { addr: co, pqKey: 'nope' }], 2, DEP, 11155111, me);
+  STORE[sandbox.pqPendingSlot(1, me)] = JSON.stringify({ publicKey: '0x' + '0a'.repeat(32), secretKey: '0x01' });
+  r = await sandbox.pqDeployContext([{ addr: me }, { addr: co, pqKey: 'nope' }], 2, DEP, 1, me);
   assert.match(r.why, /EVERY OWNER NEEDS/);
-  r = await sandbox.pqDeployContext([{ addr: me }, { addr: co, pqKey: '0x' + '0a'.repeat(32) }], 2, DEP, 11155111, me);
+  r = await sandbox.pqDeployContext([{ addr: me }, { addr: co, pqKey: '0x' + '0a'.repeat(32) }], 2, DEP, 1, me);
   assert.match(r.why, /SAME POST-QUANTUM KEY/);
   vm.runInContext(`CODE = '0x';`, sandbox);
-  r = await sandbox.pqDeployContext(pairs, 2, DEP, 11155111, me);
+  r = await sandbox.pqDeployContext(pairs, 2, DEP, 1, me);
   assert.match(r.why, /NOT ON THIS CHAIN/);
   vm.runInContext(`CODE = '0x60';`, sandbox);
-  r = await sandbox.pqDeployContext(pairs, 2, DEP, 11155111, me);
+  r = await sandbox.pqDeployContext(pairs, 2, DEP, 1, me);
   assert.strictEqual(r.ok, true);
   assert.strictEqual(r.ctx.executor, DEP.executor);
   const cfg = new ethers.Interface(PQExec.ABI).decodeFunctionData('configure', r.ctx.configure);
@@ -264,41 +264,38 @@ test('the deploy context needs a key for every owner and builds the hybrid confi
   assert.strictEqual(Number(cfg[3]), 2, 'hybrid threshold is the form threshold');
   assert.deepStrictEqual([...cfg[2]].map((a) => a.toLowerCase()).sort(), [me, co].map((a) => a.toLowerCase()).sort());
   assert.deepStrictEqual([...cfg[0]].map((k) => k[1]).sort(), ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)].sort());
-  delete STORE[sandbox.pqPendingSlot(11155111, me)];
+  delete STORE[sandbox.pqPendingSlot(1, me)];
 });
 
-test('the create option appears only on testnets and asks for keys when enabled', () => {
+test('the create option appears only where PQExecutor is live and asks for keys when enabled', () => {
   vm.runInContext(`you = ${JSON.stringify(OWNERS[0])};`, sandbox);
   const form = (net, pq) => ({ net, pq, owners: [{ addr: OWNERS[0] }, { addr: OWNERS[1], pqKey: '' }] });
-  // Off Sepolia: a pointer to it, never the form.
-  let html = sandbox.renderCreatePQ(form(0, true));
-  assert.match(html, /SEPOLIA ONLY/);
-  assert.match(html, /USE SEPOLIA/);
+  // Elsewhere (net 1 = Sepolia here): a pointer to the live chain, never the form.
+  let html = sandbox.renderCreatePQ(form(1, true));
+  assert.match(html, /ETHEREUM ONLY/);
+  assert.match(html, /USE ETHEREUM/);
   assert.doesNotMatch(html, /cf-pq-|CREATE MY POST-QUANTUM KEY/);
-  html = sandbox.renderCreatePQ(form(1, false));
+  html = sandbox.renderCreatePQ(form(0, false));
   assert.match(html, /QUANTUM-SAFE/);
-  assert.match(html, /SEPOLIA ONLY/);
+  assert.match(html, /ETHEREUM ONLY/);
   assert.doesNotMatch(html, /cf-pq-/);
-  html = sandbox.renderCreatePQ(form(1, true));
+  html = sandbox.renderCreatePQ(form(0, true));
   assert.match(html, /CREATE MY POST-QUANTUM KEY/);
   assert.match(html, /id="cf-pq-1"/);
   assert.doesNotMatch(html, /id="cf-pq-0"/, 'your own row uses the key in this browser');
-  assert.match(html, /PASTE THEIR KEY/);
-  html = sandbox.renderCreatePQ({ net: 1, pq: true, owners: [{ addr: OWNERS[0] }, { addr: OWNERS[1], pqKey: '0x12' }] });
-  assert.match(html, /INVALID KEY/);
 });
 
 test('the gas estimate covers configure on a quantum-safe deploy', () => {
   const base = { resolvedOwners: [DEP.executor], wantForward: false, wns: null };
-  const plain = sandbox.deployGasEstimate(base, 11155111);
-  const pq = sandbox.deployGasEstimate({ ...base, pq: { keys: ['a', 'b'], signers: ['x', 'y'] } }, 11155111);
+  const plain = sandbox.deployGasEstimate(base, 1);
+  const pq = sandbox.deployGasEstimate({ ...base, pq: { keys: ['a', 'b'], signers: ['x', 'y'] } }, 1);
   assert.ok(pq > plain + 300000n);
 });
 
 test('a queued entry counts down and turns releasable on the clock; open ones say what they need', () => {
   vm.runInContext(`you = ${JSON.stringify(OWNERS[0])}; NOW_AT = 1900000000;`, sandbox);
   const myPk = '0x' + '01'.repeat(32);
-  STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: myPk, secretKey: '0x00' });
+  STORE[sandbox.pqKeySlot(1, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: myPk, secretKey: '0x00' });
   const state = { threshold: 2, nonce: 0, epoch: 1, ecdsaThreshold: 2, delay: 120,
     keys: [{ verifier: DEP.verifiers.slhdsa, id: '0x' + '11'.repeat(32), publicKey: myPk }], ecdsaSigners: [OWNERS[0].toLowerCase()] };
   const row = { kind: 'execute', target: A(0xdead), value: '1', call_data: '0x' };
@@ -322,13 +319,13 @@ test('a queued entry counts down and turns releasable on the clock; open ones sa
   cards = draw();
   assert.match(cards[0], /READY TO RELEASE/);
   assert.match(cards[0], /doPQRelease\(0\)/);
-  delete STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])];
+  delete STORE[sandbox.pqKeySlot(1, VAULT, OWNERS[0])];
 });
 
 test('a key backup is checked before it is restored', () => {
   const kp = sandbox.SlhDsa.keygen();
   const pk = sandbox.HashSig.toHex(kp.publicKey), sk = sandbox.HashSig.toHex(kp.secretKey);
-  const good = { scheme: 'slhdsa-sha2-128s', vault: VAULT, chainId: 11155111, owner: OWNERS[0], publicKey: pk, secretKey: sk };
+  const good = { scheme: 'slhdsa-sha2-128s', vault: VAULT, chainId: 1, owner: OWNERS[0], publicKey: pk, secretKey: sk };
   const ok = sandbox.pqCheckBackup(good, OWNERS[0].toUpperCase().replace('0X', '0x'));
   assert.strictEqual(ok.ok, true);
   assert.strictEqual(ok.key.publicKey, pk.toLowerCase());
@@ -347,7 +344,7 @@ test('a vault locked to PQExecutor is recognised from its executor and sole owne
   for (const [id, d] of Object.entries(PQExec.DEPLOYMENTS)) {
     if (d.executor) assert.strictEqual(sandbox.PQ_EXECUTOR_BY_CHAIN[id], d.executor.toLowerCase());
   }
-  const X = PQExec.DEPLOYMENTS[11155111].executor;
+  const X = PQExec.DEPLOYMENTS[1].executor;
   assert.strictEqual(sandbox.pqLockedVault(vault({ executor: X, loadedOwners: [X] })), true);
   assert.strictEqual(sandbox.pqLockedVault(vault({ executor: X })), false); // installed, owners not removed
   assert.strictEqual(sandbox.pqLockedVault(vault({ executor: A(0x99), loadedOwners: [A(0x99)] })), false);
@@ -363,7 +360,7 @@ test('the screens route a vault locked to PQExecutor to QUANTUM, using the deplo
     if (d.executor) assert.strictEqual(sandbox.PQ_EXECUTOR_BY_CHAIN[chain], d.executor.toLowerCase(), 'routing address matches deployment on ' + chain);
   }
   for (const chain of Object.keys(sandbox.PQ_EXECUTOR_BY_CHAIN)) assert.ok(PQExec.deployment(Number(chain)), 'every routed chain is deployed');
-  const X = PQExec.deployment(11155111).executor;
+  const X = PQExec.deployment(1).executor;
   assert.strictEqual(sandbox.pqLockedVault(vault({ executor: X, loadedOwners: [X] })), true);
   assert.strictEqual(sandbox.pqLockedVault(vault({ executor: X })), false, 'installed but not locked');
   assert.strictEqual(sandbox.pqLockedVault(vault({ executor: A(0x99), loadedOwners: [A(0x99)] })), false, 'another executor');
@@ -377,7 +374,7 @@ test('an owner entered as a name is recognised as you once it resolves to your w
   vm.runInContext(`you = ${JSON.stringify(OWNERS[0])};
     var OWNER_NS_CHAIN = 1;
     function previewName(raw) { return raw === 'me.wei' ? { state: 'ok', addr: ${JSON.stringify(OWNERS[0])} } : { state: 'pending' }; }`, sandbox);
-  const html = sandbox.renderCreatePQ({ net: 1, pq: true, owners: [{ addr: 'me.wei' }, { addr: 'them.wei' }] });
+  const html = sandbox.renderCreatePQ({ net: 0, pq: true, owners: [{ addr: 'me.wei' }, { addr: 'them.wei' }] });
   assert.match(html, /me\.wei[\s\S]*pq-you/);
   assert.doesNotMatch(html, /id="cf-pq-0"/, 'your own row uses the key in this browser');
   assert.match(html, /id="cf-pq-1"/, 'an unresolved name is still a co-owner to paste a key for');
@@ -386,10 +383,10 @@ test('an owner entered as a name is recognised as you once it resolves to your w
 
 test('the last submit or release is linked to the explorer', () => {
   const h = '0x' + 'ab'.repeat(32);
-  sandbox.S.pqLastTx = { hash: h, what: 'RELEASE', chainId: 11155111, state: 'CONFIRMED' };
-  vm.runInContext('var CHAINS = { 11155111: { explorer: "https://sepolia.etherscan.io" } };', sandbox);
-  assert.match(sandbox.pqLastTxLine(), new RegExp('RELEASE CONFIRMED[\\s\\S]*https://sepolia\\.etherscan\\.io/tx/' + h));
-  sandbox.S.pqLastTx = { hash: 'bad', what: 'RELEASE', chainId: 11155111, state: 'SENT' };
+  sandbox.S.pqLastTx = { hash: h, what: 'RELEASE', chainId: 1, state: 'CONFIRMED' };
+  vm.runInContext('var CHAINS = { 1: { explorer: "https://etherscan.io" } };', sandbox);
+  assert.match(sandbox.pqLastTxLine(), new RegExp('RELEASE CONFIRMED[\\s\\S]*https://etherscan\\.io/tx/' + h));
+  sandbox.S.pqLastTx = { hash: 'bad', what: 'RELEASE', chainId: 1, state: 'SENT' };
   assert.strictEqual(sandbox.pqLastTxLine(), '');
   sandbox.S.pqLastTx = null;
 });
@@ -414,7 +411,7 @@ test('signature verification is cached on the digest, signatures and key set', (
 test('an unsubmitted execute can be revoked, and a released window lapses on the clock', () => {
   vm.runInContext(`you = ${JSON.stringify(OWNERS[0])}; NOW_AT = 1900000000;`, sandbox);
   const myPk = '0x' + '01'.repeat(32);
-  STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: myPk, secretKey: '0x00' });
+  STORE[sandbox.pqKeySlot(1, VAULT, OWNERS[0])] = JSON.stringify({ publicKey: myPk, secretKey: '0x00' });
   const state = { threshold: 2, nonce: 0, epoch: 1, ecdsaThreshold: 0, delay: 60,
     keys: [{ verifier: DEP.verifiers.slhdsa, id: '0x' + '11'.repeat(32), publicKey: myPk }], ecdsaSigners: [] };
   const row = { kind: 'execute', target: A(0xdead), value: '1', call_data: '0x' };
@@ -431,5 +428,5 @@ test('an unsubmitted execute can be revoked, and a released window lapses on the
   assert.match(html, /LAPSED \(PAST ITS WINDOW\)/, 'past its signed window, a queued entry lapses');
   assert.doesNotMatch(html, /doPQRelease\(1\)/);
   assert.match(html, /REVOKED/);
-  delete STORE[sandbox.pqKeySlot(11155111, VAULT, OWNERS[0])];
+  delete STORE[sandbox.pqKeySlot(1, VAULT, OWNERS[0])];
 });

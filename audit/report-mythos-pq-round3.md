@@ -82,6 +82,18 @@ These change the signed digests, so dapp, service and database move together:
 - **The app:** signs 0 as the gas floor for plain transfers, and the vault's own estimate plus headroom for calls.
 - **Database (schema 20261216):** `pq_proposals.min_gas` is added. `put_pq_proposal` requires a deadline on every kind and a gas floor on executes. Old rows are kept.
 
+## Found after deployment
+
+The change for Part 3 F-3 (burns keyed by `keccak256(publicKey)` alone) is
+unsafe. Verifiers are permissionless, so anyone can register a victim's public
+key under a verifier that accepts anything and burn any index of that key,
+permanently freezing a wallet that depends on a stateful key. Confirmed against
+the mainnet deployment on a fork. Stateless (SLH-DSA) keys are unaffected.
+
+Response: the app offers SLH-DSA only on mainnet, and the stateful verifiers
+must not be used with this deployment. The next executor version must key the
+bitmap by (verifier, public key), as v1 did.
+
 ## Deployment consequence
 
 The executor and all three verifiers change bytecode. The Sepolia contracts already at their CREATE3 addresses are the previous version, so this version deploys at new addresses.

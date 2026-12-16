@@ -90,8 +90,9 @@ interface IMultisigView {
 /// immutable, non-proxy verifiers.
 ///
 /// ONE-TIME KEYS. A stateful verifier returns the one-time index a signature
-/// used, and this module burns it per public key (`keccak256(publicKey)`, shared
-/// by every verifier that names it) on this chain and deployment. Signers must
+/// used, and this module burns it per (verifier, public key), on this chain and
+/// deployment, so only signatures that key's own verifier accepts can burn its
+/// indexes. Signers must
 /// still never sign twice on one index, and must keep ONE counter per key across
 /// all chains, verifiers and modules (see dapp/hashsig.js). Stateless keys burn
 /// nothing.
@@ -214,9 +215,11 @@ contract PQExecutor {
     mapping(address multisig => Key[]) internal _keys;
     /// @dev eta in the low 64 bits, the last releasable second above them.
     mapping(address multisig => mapping(bytes32 hash => uint256 entry)) internal _queue;
-    /// @dev One-time indexes burned, keyed by keccak256(publicKey) alone, so a
-    /// key re-registered under another verifier address shares its bitmap.
-    mapping(bytes32 burnKey => mapping(uint256 word => uint256 bits)) internal _used;
+    /// @dev One-time indexes burned, keyed by key id: keccak256(abi.encode(
+    /// verifier, publicKey)). The verifier MUST be part of this key. Public keys
+    /// are public and anyone can deploy a verifier, so a bitmap shared by public
+    /// key alone would let a stranger burn another wallet's one-time indexes.
+    mapping(bytes32 keyId => mapping(uint256 word => uint256 bits)) internal _used;
     /// @dev Digests that can never authorise again: one-shot bundles (cancels
     /// and locks) once used, and any bundle a cancel revoked before it ran.
     mapping(address multisig => mapping(bytes32 digest => bool)) public spent;
@@ -806,10 +809,8 @@ contract PQExecutor {
     /// @dev Whether a stateful key's one-time index has been burned on THIS
     /// chain. A false answer does NOT make an index safe to sign with —
     /// signatures that never reached the chain are invisible here.
-    /// `burnKey` is keccak256(publicKey): the bitmap is shared by every
-    /// verifier the same key bytes are registered under.
-    function isUsed(bytes32 burnKey, uint256 index) public view returns (bool) {
-        return _used[burnKey][index >> 8] & (1 << (index & 0xFF)) != 0;
+    function isUsed(bytes32 id, uint256 index) public view returns (bool) {
+        return _used[id][index >> 8] & (1 << (index & 0xFF)) != 0;
     }
 
     /// @dev The id a key gets: keccak256(abi.encode(verifier, publicKey)).
@@ -908,16 +909,15 @@ contract PQExecutor {
     function _check(Key storage k, bytes calldata signature, bytes32 hash) internal {
         address verifier = k.verifier;
         require(verifier.codehash == k.codehash, InvalidSig());
-        bytes memory publicKey = k.publicKey;
-        (bool ok, uint256 oneTime) = IPQVerifier(verifier).verify(publicKey, hash, signature);
+        (bool ok, uint256 oneTime) = IPQVerifier(verifier).verify(k.publicKey, hash, signature);
         require(ok, InvalidSig());
-        if (oneTime != STATELESS) _burn(keccak256(publicKey), oneTime);
+        if (oneTime != STATELESS) _burn(k.id, oneTime);
     }
 
-    function _burn(bytes32 burnKey, uint256 index) internal {
+    function _burn(bytes32 id, uint256 index) internal {
         uint256 bit = 1 << (index & 0xFF);
-        uint256 bits = _used[burnKey][index >> 8];
+        uint256 bits = _used[id][index >> 8];
         require(bits & bit == 0, OneTimeUsed());
-        _used[burnKey][index >> 8] = bits | bit;
+        _used[id][index >> 8] = bits | bit;
     }
 }
