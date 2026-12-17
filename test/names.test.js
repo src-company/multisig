@@ -59,7 +59,7 @@ const NEEDED = [
   'WNS_CHAIN_ID', 'WNS_NAME_RE',
   'nameNearMiss', 'linkableName', 'parseDeepLink',
   '_addrState', 'addrHint', 'ownerRowNote', '_onKey',
-  'altChainAddress',
+  'altChainAddress', 'isAddress',
 ];
 
 // Stubs, kept as thin as each function will tolerate. Anything with real
@@ -68,10 +68,15 @@ const sandbox = {
   S: { chainId: 1 },
   CHAINS: { 1: {}, 8453: {}, 42161: {}, 10: {}, 11155111: {}, 84532: {}, 4326: {}, 4663: {} },
   _OWNER_STATE_COLOR: { address: 'var(--g)', name: 'var(--a)', invalid: 'var(--r)', dup: 'var(--r)', empty: 'var(--d)' },
-  ethers: {
+  viem: {
     isAddress: a => /^0x[0-9a-fA-F]{40}$/.test(String(a)) && !/^0x[0-9a-f]*[A-F]/.test(String(a).slice(0, 2)),
     getAddress: a => String(a),
+    normalize: n => n,
+    // ENSIP-11, as viem computes it.
+    toCoinType: id => BigInt((0x80000000 | id) >>> 0),
+    getEnsAddress: async () => null,
   },
+  ENS_UNIVERSAL_RESOLVER: '0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe',
   esc: s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
   shortAddr: a => (/^0x[0-9a-fA-F]{40}$/.test(a || '') ? a.slice(0, 6) + '…' + a.slice(-4) : (a || '')),
   // ownerRowNote asks the chain whether an owner is a contract. That answer is
@@ -258,18 +263,21 @@ test('following a link adopts its chain rather than open-coding the swap', () =>
     'handleDeepLink rebuilds the provider by hand again, which is the half of the swap that looks complete');
 });
 
-test('a per-chain address is asked for by chain id, which ethers turns into the coin type', async () => {
-  // ethers adds 0x80000000 to an EVM chain id itself. Handed the coin type
-  // already offset, it skipped the record and answered null, so a name that
-  // publishes a different address for this chain was never flagged.
+test('a per-chain address is asked for by the chain\'s ENSIP-11 coin type, offset once', async () => {
+  // The coin type is 0x80000000 | chainId. Offset twice, or not at all, the
+  // resolver is asked for a record nobody publishes and answers null, so a name
+  // that publishes a different address for this chain is never flagged.
   const OTHER = '0x1111111111111111111111111111111111111111';
+  const BASE_COIN = 0x80000000n + 8453n;
   const asked = [];
-  sandbox.mainnetRpc = () => ({ getResolver: async () => ({ getAddress: async t => { asked.push(t); return t === 8453 ? OTHER : null; } }) });
+  sandbox.mainnetRpc = () => ({});
+  sandbox.viem.getEnsAddress = async (client, { coinType }) => { asked.push(coinType); return coinType === BASE_COIN ? OTHER : null; };
   assert.equal(await altChainAddress('alice.eth', 8453, ADDR), OTHER);
-  assert.deepEqual(asked, [8453]);
+  assert.deepEqual(asked, [BASE_COIN]);
   // A record that agrees with mainnet, mainnet itself, and a basename are all silent.
   assert.equal(await altChainAddress('alice.eth', 8453, OTHER), null);
   assert.equal(await altChainAddress('alice.eth', 1, ADDR), null);
   assert.equal(await altChainAddress('alice.base.eth', 8453, ADDR), null);
   sandbox.mainnetRpc = () => null;
+  sandbox.viem.getEnsAddress = async () => null;
 });

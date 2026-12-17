@@ -8,7 +8,7 @@
 // and in test/PQExecutorPlans.t.sol, which rebuilds the same calldata in
 // Solidity, requires it byte for byte, and runs the upgrade on a real wallet.
 
-const { test } = require('node:test');
+const { test, before } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -21,11 +21,17 @@ const FIXTURE = path.join(__dirname, 'fixtures', 'pqexec-plans.json');
 const sandbox = { crypto: webcrypto, console };
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-for (const f of ['ethers.slim.min.js', 'hashsig.js', 'pqexecutor.js']) {
+for (const f of ['viem.min.js', 'hashsig.js', 'pqexecutor.js']) {
   vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', f), 'utf8'), sandbox);
 }
-const { PQExec, ethers } = sandbox;
+const { PQExec, viem, ox } = sandbox;
+// Calldata decoding by name over a parsed ABI, refusing any other function.
+const iface = (abi) => ({
+  decodeFunctionData(name, data) { const d = viem.decodeFunctionData({ abi, data }); assert.strictEqual(d.functionName, name); return d.args; },
+  parseTransaction({ data }) { const d = viem.decodeFunctionData({ abi, data }); return { name: d.functionName, args: d.args }; },
+});
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
 const A = (n) => '0x' + n.toString(16).padStart(40, '0');
@@ -49,7 +55,7 @@ test('keyId matches abi.encode(verifier, publicKey)', () => {
   const k = SCENARIO.keys[0];
   assert.strictEqual(
     PQExec.keyId(k.verifier, k.publicKey),
-    ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(['address', 'bytes'], [k.verifier, k.publicKey]))
+    viem.keccak256(viem.encodeAbiParameters([{ type: 'address' }, { type: 'bytes' }], [k.verifier, k.publicKey]))
   );
 });
 
@@ -81,13 +87,13 @@ test('the safe default is always hybrid', () => {
 test('upgrade batch: configure, install, then lockSelf with the pending entries — one atomic lock', () => {
   const plan = PQExec.safeDefaultUpgrade({ ...SCENARIO, pending: ['0x' + 'ee'.repeat(32), SCENARIO.pending[0], SCENARIO.pending[0]] });
   assert.strictEqual(plan.to, SCENARIO.wallet);
-  const w = new ethers.Interface(PQExec.WALLET_ABI);
-  const pq = new ethers.Interface(PQExec.ABI);
+  const w = iface(PQExec.WALLET_ABI);
+  const pq = iface(PQExec.ABI);
   const [targets, values, datas] = w.decodeFunctionData('batch', plan.data);
   assert.strictEqual(targets.length, 3);
   assert.ok(values.every((v) => v === 0n));
-  const ex = ethers.getAddress(SCENARIO.executor);
-  const wa = ethers.getAddress(SCENARIO.wallet);
+  const ex = viem.getAddress(SCENARIO.executor);
+  const wa = viem.getAddress(SCENARIO.wallet);
   assert.deepStrictEqual(plain(targets), [ex, wa, ex]);
   const cfg = pq.decodeFunctionData('configure', datas[0]);
   assert.strictEqual(Number(cfg[1]), 2);
@@ -123,7 +129,7 @@ test('new-wallet salt is bound to the caller, random below', () => {
 const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const hex64 = (x) => x.toString(16).padStart(64, '0');
 function pub(key) { const c = createECDH('secp256k1'); c.setPrivateKey(Buffer.from(hex64(key), 'hex')); return c.getPublicKey(); }
-function addr(key) { return '0x' + ethers.keccak256('0x' + pub(key).subarray(1).toString('hex')).slice(-40); }
+function addr(key) { return '0x' + viem.keccak256('0x' + pub(key).subarray(1).toString('hex')).slice(-40); }
 function ecsign(hash, key) {
   const point = pub(2n);
   const r = BigInt('0x' + point.subarray(1, 33).toString('hex')) % N;
@@ -142,7 +148,7 @@ function row(ownerKey, overrides = {}, signerKey = ownerKey) {
   const r = { owner: addr(ownerKey).toLowerCase(), verifier: DEP.verifiers.slhdsa, public_key: '0x' + ownerKey.toString(16).padStart(2, '0').repeat(32),
     issued_at: 1900000000, ...overrides };
   const t = PQExec.keyAttestationTypedData({ chainId: 11155111, wallet: WALLET, verifier: r.verifier, publicKey: r.public_key, issuedAt: r.issued_at });
-  r.attestation = ecsign(ethers.TypedDataEncoder.hash(t.domain, t.types, t.message), signerKey);
+  r.attestation = ecsign(viem.hashTypedData(t), signerKey);
   return r;
 }
 const CTX = { chainId: 11155111, wallet: WALLET, owners: OWNERS, verifiers: DEP.verifiers };
@@ -194,6 +200,7 @@ test('post-quantum is live on Ethereum and Sepolia, SLH-DSA only, and inert else
 // ── operating a locked wallet ────────────────────────────────────────────
 
 vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'slhdsa.min.js'), 'utf8'), sandbox);
+before(() => sandbox.SlhDsa.ready);
 const NOBLE = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'slhdsa-noble-sha2-128s.json'), 'utf8'));
 const PLANS = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
 
@@ -251,22 +258,22 @@ test('bundles pick by key index and signer order, and say what is missing', () =
 });
 
 test('submit and release calldata decode back to the proposal', () => {
-  const iface = new ethers.Interface(PQExec.ABI);
+  const pqi = iface(PQExec.ABI);
   const row = { kind: 'execute', epoch: 2, nonce: 3, deadline: 1900000000, min_gas: 70000, target: A(0xdead), value: '5', call_data: '0x1234' };
   const bundle = { sigs: [{ key: 0, signature: '0xaa' }], ecdsa: '0x' };
-  const d = iface.decodeFunctionData('execute', PQExec.submitData(row, SCENARIO.wallet, bundle));
+  const d = pqi.decodeFunctionData('execute', PQExec.submitData(row, SCENARIO.wallet, bundle));
   assert.strictEqual(d[1].toLowerCase(), row.target);
   assert.strictEqual(d[2], 5n);
   assert.strictEqual(Number(d[4]), row.deadline);
   assert.strictEqual(Number(d[5]), 70000, 'minGas is submitted as signed');
-  const q = iface.decodeFunctionData('executeQueued', PQExec.executeQueuedData(row, SCENARIO.wallet));
+  const q = pqi.decodeFunctionData('executeQueued', PQExec.executeQueuedData(row, SCENARIO.wallet));
   assert.deepStrictEqual([Number(q[4]), Number(q[5]), Number(q[6]), Number(q[7])], [3, 2, 1900000000, 70000]);
-  const c = iface.decodeFunctionData('cancel', PQExec.submitData({ kind: 'cancel', epoch: 2, hashes: SCENARIO.pending, deadline: 1800000000 }, SCENARIO.wallet, bundle));
+  const c = pqi.decodeFunctionData('cancel', PQExec.submitData({ kind: 'cancel', epoch: 2, hashes: SCENARIO.pending, deadline: 1800000000 }, SCENARIO.wallet, bundle));
   assert.deepStrictEqual(plain(c[1]), SCENARIO.pending);
   assert.strictEqual(Number(c[2]), 1800000000);
-  const cw = iface.decodeFunctionData('cancelWallet', PQExec.submitData({ kind: 'cancelWallet', epoch: 2, hashes: SCENARIO.pending, deadline: 1800000000 }, SCENARIO.wallet, bundle));
+  const cw = pqi.decodeFunctionData('cancelWallet', PQExec.submitData({ kind: 'cancelWallet', epoch: 2, hashes: SCENARIO.pending, deadline: 1800000000 }, SCENARIO.wallet, bundle));
   assert.strictEqual(Number(cw[2]), 1800000000);
-  const l = iface.decodeFunctionData('lockWallet', PQExec.submitData({ kind: 'lock', epoch: 2, hashes: SCENARIO.pending, deadline: 1900000000 }, SCENARIO.wallet, bundle));
+  const l = pqi.decodeFunctionData('lockWallet', PQExec.submitData({ kind: 'lock', epoch: 2, hashes: SCENARIO.pending, deadline: 1900000000 }, SCENARIO.wallet, bundle));
   assert.deepStrictEqual(plain(l[1]), SCENARIO.pending);
   assert.strictEqual(Number(l[2]), 1900000000);
 });

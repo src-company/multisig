@@ -53,11 +53,11 @@ function grab(name) {
   return LINES.slice(start, end + 1).join('\n');
 }
 
-const NEEDED = ['SWISSKNIFE_DECODER', 'DECODE_TITLE', 'swissKnifeUrl', 'decoderChainId', 'txDecodeLink'];
+const NEEDED = ['SWISSKNIFE_DECODER', 'DECODE_TITLE', 'swissKnifeUrl', 'decoderChainId', 'txDecodeLink', 'isAddress'];
 
 const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-// isAddress accepts either case, the way ethers does — a signer pastes whatever
+// isAddress accepts either case, the way the page's isAddress does — a signer pastes whatever
 // their explorer handed them. getAddress is stubbed to the one pair of forms
 // these tests move between rather than to a vendored keccak: what lives in this
 // file is that the call is made at all, not EIP-55 itself.
@@ -68,7 +68,7 @@ const sandbox = {
   URLSearchParams,
   S: { demoMode: false, chainId: 1, sel: 0, vaults: [] },
   esc,
-  ethers: {
+  viem: {
     isAddress: a => /^0x[0-9a-fA-F]{40}$/.test(a || ''),
     getAddress: a => WSTETH_LOWER === a ? WSTETH : (LIDO_WQ_LOWER === a ? LIDO_WQ : a),
   },
@@ -159,7 +159,7 @@ test('an unknown chain is left out rather than defaulting to mainnet', () => {
 });
 
 test('a lowercase address is checksummed on the way out', () => {
-  // ethers.getAddress does this for real; the stub above only proves the call
+  // viem.getAddress does this for real; the stub above only proves the call
   // is made, which is the part that lives in this file.
   const url = new URL(swissKnifeUrl(TRANSFER, WSTETH_LOWER, 1));
   assert.strictEqual(url.searchParams.get('address'), WSTETH);

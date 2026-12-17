@@ -3,11 +3,11 @@
 //   node --test test/hashsig.test.js
 //   UPDATE_FIXTURES=1 node --test test/hashsig.test.js   (rewrite the vector)
 //
-// dapp/hashsig.js runs in a sandbox next to the vendored ethers, the way the
+// dapp/hashsig.js runs in a sandbox next to the vendored viem, the way the
 // page will load it. Three things are defended here:
 //
 // 1. Its keccak256 is keccak256. It is hand-written for speed, so it is checked
-//    against ethers on every input length across several sponge blocks.
+//    against viem on every input length across several sponge blocks.
 // 2. It agrees with the contract. test/fixtures/hashsig-vector.json is
 //    regenerated here and must match the committed file byte for byte;
 //    test/HashSigVectors.t.sol checks the same file against the Solidity
@@ -28,16 +28,17 @@ const FIXTURE = path.join(__dirname, 'fixtures', 'hashsig-vector.json');
 const sandbox = { crypto: webcrypto, console };
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'hashsig.js'), 'utf8'), sandbox);
-const { HashSig, ethers } = sandbox;
+const { HashSig, viem } = sandbox;
 
 // Plain JSON round-trip strips sandbox-realm prototypes so deepStrictEqual
 // compares values, not realms.
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
-const id = (s) => ethers.keccak256(ethers.toUtf8Bytes(s));
+const id = (s) => viem.keccak256(viem.stringToHex(s));
 
 const KEY = HashSig.generate({ height: 3, secret: id('hashsig vector secret'), seed: id('hashsig vector seed') });
 const noop = async () => {};
@@ -53,18 +54,18 @@ function flipHex(h, at) {
 
 // ── keccak256 ──────────────────────────────────────────────────────────
 
-test('keccak256 matches ethers for every length 0..700', () => {
+test('keccak256 matches viem for every length 0..700', () => {
   for (let len = 0; len <= 700; len++) {
     const b = new Uint8Array(len);
     for (let i = 0; i < len; i++) b[i] = (i * 131 + len * 7 + 13) & 0xff;
-    assert.strictEqual(HashSig.toHex(HashSig.keccak256(b)), ethers.keccak256(HashSig.toHex(b)), 'length ' + len);
+    assert.strictEqual(HashSig.toHex(HashSig.keccak256(b)), viem.keccak256(HashSig.toHex(b)), 'length ' + len);
   }
 });
 
-test('keccak256 matches ethers on random 2208-byte leaf inputs', () => {
+test('keccak256 matches viem on random 2208-byte leaf inputs', () => {
   for (let k = 0; k < 20; k++) {
     const b = webcrypto.getRandomValues(new Uint8Array(2208));
-    assert.strictEqual(HashSig.toHex(HashSig.keccak256(b)), ethers.keccak256(HashSig.toHex(b)));
+    assert.strictEqual(HashSig.toHex(HashSig.keccak256(b)), viem.keccak256(HashSig.toHex(b)));
   }
 });
 
@@ -333,18 +334,18 @@ test('one secret under two seeds or heights gives unrelated one-time keys', asyn
 // ── contract surface ───────────────────────────────────────────────────
 
 test('ABI parses and encodes an execute call with a signature bundle', async () => {
-  const iface = new ethers.Interface(HashSig.ABI);
+  const abi = viem.parseAbi(HashSig.ABI);
   for (const f of ['configure', 'execute', 'executeQueued', 'cancel', 'cancelWallet', 'effectiveDelay', 'getCancelWalletHash', 'getEcdsaSigners']) {
-    assert.ok(iface.getFunction(f), f);
+    assert.ok(viem.getAbiItem({ abi, name: f }), f);
   }
   const { sig } = await HashSig.sign(KEY, id('abi'), { keyIndex: 0, persist: noop });
-  const data = iface.encodeFunctionData('execute', [
+  const data = viem.encodeFunctionData({ abi, functionName: 'execute', args: [
     '0x000000000000000000000000000000000000bEEF', '0x000000000000000000000000000000000000dEaD', 1n, '0x', [sig], '0x',
-  ]);
+  ] });
   assert.match(data, /^0x[0-9a-f]+$/);
   // selector + 5 head words + array + one tuple (4 head words + 67 chain + path)
   assert.ok((data.length - 2) / 2 > 32 * (67 + 3 + 4));
-  const cfg = iface.encodeFunctionData('configure', [[HashSig.publicKey(KEY)], 1, 0, [], 0]);
+  const cfg = viem.encodeFunctionData({ abi, functionName: 'configure', args: [[HashSig.publicKey(KEY)], 1, 0, [], 0] });
   assert.match(cfg, /^0x/);
 });
 
@@ -367,7 +368,7 @@ test('typed data hashes to the digest both halves sign', () => {
     target: '0x000000000000000000000000000000000000dead', value: 1, data: '0x', nonce: 0 };
   const t = HashSig.executeTypedData(p);
   assert.strictEqual(t.primaryType, 'HashSigExecute');
-  assert.strictEqual(ethers.TypedDataEncoder.hash(t.domain, t.types, t.message), HashSig.executeDigest(p));
+  assert.strictEqual(viem.hashTypedData(t), HashSig.executeDigest(p));
 });
 
 // ── cross-implementation vector ────────────────────────────────────────

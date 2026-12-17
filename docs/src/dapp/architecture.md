@@ -3,7 +3,7 @@
 ## No build step
 
 `dapp/index.html` is the whole application — markup, styles and logic in one file —
-and it runs when opened. `ethers` and WalletConnect are vendored next to it rather
+and it runs when opened. `viem` and WalletConnect are vendored next to it rather
 than pulled from a CDN, so the app has no build pipeline to trust and no third-party
 script host to depend on. WalletConnect is ~635 KB and only needed if the user picks
 it, so it is injected on demand, once, with concurrent callers sharing a single
@@ -55,18 +55,17 @@ WalletConnect answers out of its own session state with a decimal number.
 
 ## RPC resilience
 
-Each chain is read through an ethers `FallbackProvider` over two or three public
-RPCs with a one-provider quorum and a 2-second stall timeout.
+Each chain is read through a viem client whose `fallback` transport wraps two or
+three public RPCs. Every request goes to the first RPC and moves to the next on an
+error, or after a 2-second stall.
 
-One detail is load-bearing. A `FallbackProvider` is not self-healing: ethers marks a
-backend with `_lastFatalError` the first time its `getBlockNumber` throws and never
-clears it, and once every backend carries one, the provider answers *"no runners?!"*
-to everything from then on. Cached forever, a single network blip — a sleeping
-laptop, a dropped tunnel — would silently kill a chain for the rest of the page
-session. Mainnet is the worst one to lose, because every `.eth` / `.wei` / `.gwei`
-name is resolved there no matter which chain the app is on, so a wedged mainnet
-provider would take name resolution down everywhere. The app therefore watches for
-that error and rebuilds the provider on the next call.
+One detail is load-bearing. The fallback keeps no memory of an earlier failure, so
+a network blip — a sleeping laptop, a dropped tunnel — costs the requests made
+during it and not the chain for the rest of the page session. Mainnet is the one
+that matters most, because every `.eth` / `.wei` / `.gwei` name is resolved there no
+matter which chain the app is on. (ethers' `FallbackProvider`, which the app used
+before, marked a backend dead for good the first time it failed, and the app had to
+rebuild the provider to recover.)
 
 ### One deliberate exception
 

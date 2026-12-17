@@ -4,13 +4,13 @@
 //   node --test test/pqui.test.js
 //
 // The functions are lifted out of dapp/index.html by name, the way every other
-// suite does it, and run against the real dapp/pqexecutor.js and ethers. What is
+// suite does it, and run against the real dapp/pqexecutor.js and viem. What is
 // defended: the tab exists only on testnets; a registry row counts only if its
 // attestation verifies against the vault's ON-CHAIN owners; the upgrade cancels
 // exactly the entries in the wallet's own queue; and the tab never offers the
 // upgrade until every owner has a verified key.
 
-const { test } = require('node:test');
+const { test, before } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -47,8 +47,9 @@ function grab(name) {
 const sandbox = { crypto: webcrypto, console, setTimeout: () => {}, localStorage: null };
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-for (const f of ['ethers.slim.min.js', 'hashsig.js', 'slhdsa.min.js', 'pqexecutor.js']) {
+for (const f of ['viem.min.js', 'hashsig.js', 'slhdsa.min.js', 'pqexecutor.js']) {
   vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', f), 'utf8'), sandbox);
 }
 const STORE = {};
@@ -61,24 +62,24 @@ vm.runInContext(`
   function render() {}
   function esc(s) { return String(s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';'); }
   var NETS = [{ name: 'ETHEREUM', id: 1 }, { name: 'BASE', id: 8453 }];
-  var ethers = globalThis.ethers;
   var CODE = '0x60';
-  function makeProvider() { return { getCode: async () => CODE }; }
+  function makeProvider() { return { request: async ({ method }) => method === 'eth_getCode' ? CODE : null }; }
   var WNS_CHAIN_ID = 1;
   var NOW_AT = 1900000000;
   function NOW() { return NOW_AT; }
 `, Object.assign(sandbox, { STORE }));
 const NEEDED = ['pqChain', 'pqKeySlot', 'pqLocalKey', 'pqVerifiedRows', 'pqPendingWalletEntries', 'renderPQ', 'renderPQOperating', 'pqMyKeyIndex', 'PQ_STATUS',
   'pqPendingSlot', 'pqPendingKey', 'pqAdoptPending', 'pqDeployContext', 'renderCreatePQ', 'deployGasEstimate',
-  'fmtDelay', 'fmtEta', 'pqStatusNow', 'PQ_GRACE', 'PQ_EXECUTOR_BY_CHAIN', 'pqLockedVault', 'pqSigLabel', 'pqLastTxLine', 'pqVerifiedCached', 'PQ_VERIFY_CACHE', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr'];
+  'fmtDelay', 'fmtEta', 'pqStatusNow', 'PQ_GRACE', 'PQ_EXECUTOR_BY_CHAIN', 'pqLockedVault', 'pqSigLabel', 'pqLastTxLine', 'pqVerifiedCached', 'PQ_VERIFY_CACHE', 'pqCheckBackup', 'pqHexBytes', 'jstr', 'shortAddr', 'codeAt'];
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + NEEDED.map(n => `globalThis.${n} = ${n};`).join('\n'), sandbox);
-const { PQExec, ethers } = sandbox;
+const { PQExec, viem } = sandbox;
+before(() => sandbox.SlhDsa.ready); // the WASM SLH-DSA engine compiles asynchronously
 
 // Test-only secp256k1 signer (fixed k = 2). NEVER use for a real key.
 const N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 const hex64 = (x) => x.toString(16).padStart(64, '0');
 function pub(key) { const c = createECDH('secp256k1'); c.setPrivateKey(Buffer.from(hex64(key), 'hex')); return c.getPublicKey(); }
-function addr(key) { return '0x' + ethers.keccak256('0x' + pub(key).subarray(1).toString('hex')).slice(-40); }
+function addr(key) { return '0x' + viem.keccak256('0x' + pub(key).subarray(1).toString('hex')).slice(-40); }
 function ecsign(hash, key) {
   const point = pub(2n);
   const r = BigInt('0x' + point.subarray(1, 33).toString('hex')) % N;
@@ -95,7 +96,7 @@ const OWNERS = [addr(1n), addr(3n)];
 function row(ownerKey, signerKey = ownerKey) {
   const r = { owner: addr(ownerKey).toLowerCase(), verifier: DEP.verifiers.slhdsa, public_key: '0x' + ownerKey.toString(16).padStart(2, '0') + 'ab'.repeat(31), issued_at: 1900000000 };
   const t = PQExec.keyAttestationTypedData({ chainId: 1, wallet: VAULT, verifier: r.verifier, publicKey: r.public_key, issuedAt: r.issued_at });
-  r.attestation = ecsign(ethers.TypedDataEncoder.hash(t.domain, t.types, t.message), signerKey);
+  r.attestation = ecsign(viem.hashTypedData(t), signerKey);
   return r;
 }
 function vault(over = {}) {
@@ -207,7 +208,7 @@ test('proposal actions follow status, signatures and whether you have signed', (
   assert.match(cards[3], /doPQCancelEntry\(3\)/);
   assert.doesNotMatch(cards[3], /doPQRelease/);
   assert.doesNotMatch(cards[4] + cards[5], /onclick/);
-  assert.match(cards[0], /SEND 1\.0 ETH TO/);
+  assert.match(cards[0], /SEND 1 ETH TO/);
   delete STORE[sandbox.pqKeySlot(1, VAULT, OWNERS[0])];
 });
 
@@ -259,11 +260,11 @@ test('the deploy context needs a key for every owner and builds the hybrid confi
   r = await sandbox.pqDeployContext(pairs, 2, DEP, 1, me);
   assert.strictEqual(r.ok, true);
   assert.strictEqual(r.ctx.executor, DEP.executor);
-  const cfg = new ethers.Interface(PQExec.ABI).decodeFunctionData('configure', r.ctx.configure);
+  const cfg = viem.decodeFunctionData({ abi: PQExec.ABI, data: r.ctx.configure }).args;
   assert.strictEqual(Number(cfg[1]), 2);
   assert.strictEqual(Number(cfg[3]), 2, 'hybrid threshold is the form threshold');
   assert.deepStrictEqual([...cfg[2]].map((a) => a.toLowerCase()).sort(), [me, co].map((a) => a.toLowerCase()).sort());
-  assert.deepStrictEqual([...cfg[0]].map((k) => k[1]).sort(), ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)].sort());
+  assert.deepStrictEqual([...cfg[0]].map((k) => k.publicKey).sort(), ['0x' + '0a'.repeat(32), '0x' + '0b'.repeat(32)].sort());
   delete STORE[sandbox.pqPendingSlot(1, me)];
 });
 

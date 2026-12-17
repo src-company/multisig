@@ -25,14 +25,14 @@
 // parent node nobody recognises, is the whole attack — everything after it is
 // the co-signer doing what they were told.
 //
-// So: real ethers, real ABIs, real selectors. The interfaces are lifted from the
+// So: real viem, real ABIs, real selectors. The interfaces are lifted from the
 // file rather than rebuilt here, because a classifier tested against a decoder
 // this suite wrote would only ever be asserting that two of my own opinions
 // agree. The one thing stubbed is the chain, which txKind never asks.
 //
-// The ethers bundle in dapp/ is the same one the page loads, and it ends in
-// `globalThis.ethers = …`, so running it inside the sandbox gives the lifted
-// code the exact library the browser gives it. It is not a Node build of ethers
+// The viem bundle in dapp/ is the same one the page loads, and it ends in
+// `globalThis.viem = …`, so running it inside the sandbox gives the lifted
+// code the exact library the browser gives it. It is not a Node build of viem
 // and deliberately is not: what ships is what is tested.
 
 const { test } = require('node:test');
@@ -45,7 +45,7 @@ const SRC = fs.readFileSync(path.join(__dirname, '..', 'dapp', 'index.html'), 'u
 const LINES = SRC.split('\n');
 
 // A `const NAME = ...` one-liner, a `function NAME(...)` closed by a brace in
-// column 0, or a multi-line `const NAME = {` / `[` / `new ethers.Interface([`
+// column 0, or a multi-line `const NAME = {` / `[` / `viem.parseAbi([`
 // closed by a `}`, `]` or `)` in column 0 — the shapes this file uses. `let` is
 // read the same way as `const`: one of the caches the classifier memoises into
 // is declared with it, and lifting the function without its cache is lifting a
@@ -89,9 +89,8 @@ const NEEDED = [
   'WEINS', 'WNS_ID_REGISTRAR', 'WNS_ID_PARENT', 'WNS_ID_SUFFIX',
   'MAX_SAFE_THRESHOLD', 'DELAY_SANE_MAX', 'SLOW_ADDRESS',
   // ABIs, interfaces, selectors — the real decoders, not stand-ins
-  'MULTISIG_ABI', 'msIface', 'TIMELOCK_EXECUTOR_ABI', 'tlIface',
-  'ERC20_ABI', 'erc20Iface', 'SLOW_ABI', 'slowIface',
-  'WEINS_ABI', 'weinsIface', 'wnsRegIface',
+  'MULTISIG_ABI', 'TIMELOCK_EXECUTOR_ABI', 'ERC20_ABI', 'SLOW_ABI',
+  'WEINS_ABI', 'WNS_REG_ABI', 'decodeCall', 'isAddress',
   'SEL', 'SEL_RE', 'selOf',
   // which contract a selector names, and on which chains it exists
   'STAKE_CHAIN_ID', 'WNS_CHAIN_ID', 'SLOW_CHAINS', 'slowOnChain',
@@ -125,8 +124,9 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 
 const handOut = NEEDED.map(n => `globalThis[${JSON.stringify(n)}] = ${n};`).join('\n');
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + handOut, sandbox);
@@ -135,14 +135,18 @@ for (const n of NEEDED) {
 }
 
 const {
-  ethers, txKind, selectorToLabel, isCancelTx, nextNonce, pendingPolicyChanges,
+  viem, txKind, selectorToLabel, isCancelTx, nextNonce, pendingPolicyChanges,
   lockedDest, executorRisk, isGuardHookAddr, fastPathVoidsTimelock,
-  isKnownMultisigSelector, selOf, msIface, erc20Iface, slowIface, tlIface,
-  wnsRegIface, weinsIface, SEL, FACTORY, IMPLEMENTATION, TIMELOCK_EXECUTOR,
+  isKnownMultisigSelector, selOf, MULTISIG_ABI, ERC20_ABI, SLOW_ABI,
+  TIMELOCK_EXECUTOR_ABI, WNS_REG_ABI, WEINS_ABI, SEL, FACTORY, IMPLEMENTATION, TIMELOCK_EXECUTOR,
   WSTETH_ADDRESS, WEINS, WNS_ID_REGISTRAR, WNS_ID_PARENT, wnsSubId,
   MAX_SAFE_THRESHOLD, DELAY_SANE_MAX, SLOW_ADDRESS,
   indexAbiSelectors, verifiedFn, abiTypeSig, fmtAbiArg,
 } = sandbox;
+// Calldata for a call by name, encoded through the page's own ABIs.
+const coder = abi => ({ encodeFunctionData: (functionName, args = []) => viem.encodeFunctionData({ abi, functionName, args }) });
+const msIface = coder(MULTISIG_ABI), erc20Iface = coder(ERC20_ABI), slowIface = coder(SLOW_ABI);
+const tlIface = coder(TIMELOCK_EXECUTOR_ABI), wnsRegIface = coder(WNS_REG_ABI), weinsIface = coder(WEINS_ABI);
 
 // Deliberately none of these carry 0x1111 in their top or bottom 16 bits — that
 // is the guard-hook marker, and a vault address that happened to carry it would
@@ -202,7 +206,7 @@ test('the vault\'s own functions addressed to another contract change nothing he
     assert.match(k.label, / · ANOTHER CONTRACT$/, `${fn} aimed at a stranger read as ${k.label}`);
     assert.equal(k.tone, 'danger');
     assert.ok(k.warn, `${fn} aimed at a stranger was not flagged`);
-    assert.match(k.note, /SENDS IT 50\.0 ETH/, 'the value riding on it is not named');
+    assert.match(k.note, /SENDS IT 50 ETH/, 'the value riding on it is not named');
   }
   // Addressed to the vault, the policy branches are untouched.
   assert.equal(txKind(prop({ target: VAULT, callData: ms('addOwner', [BOB]) }), vault()).label, 'ADD OWNER');
@@ -217,7 +221,7 @@ test('a batch member says what it moves and to whom', () => {
     slowIface.encodeFunctionData('depositTo', [TOKEN, ALICE, 7n, 604800, '0x']),
   ]]);
   const k = txKind(prop({ target: VAULT, callData: data }), vault());
-  assert.match(k.note, /ETH TRANSFER OF 1\.0 ETH → 0x3333…3333/);
+  assert.match(k.note, /ETH TRANSFER OF 1 ETH → 0x3333…3333/);
   // A known token in its own units; the recipient out of the calldata, not the token.
   assert.match(k.note, /ERC20 TRANSFER OF 2,500 USDC → 0x2222…2222/);
   assert.match(k.note, /ERC20 APPROVE OF UNLIMITED 0x4444…4444 FOR /);
@@ -318,7 +322,7 @@ test('ETH to wstETH with empty calldata is a stake, read off the call and not of
 // kind. Value that reaches one is gone from everybody, permanently.
 
 test('every address with no withdrawal path is named, and ETH sent to one is called a burn', () => {
-  for (const dest of [FACTORY, IMPLEMENTATION, TIMELOCK_EXECUTOR, ethers.ZeroAddress,
+  for (const dest of [FACTORY, IMPLEMENTATION, TIMELOCK_EXECUTOR, viem.zeroAddress,
                       '0x0000000000000000000000000000000000000001']) {
     assert.ok(lockedDest(dest), `${dest} is a locked destination and lockedDest does not say so`);
     const k = txKind(prop({ target: dest, rawValue: '1' }), vault());
@@ -431,7 +435,7 @@ test('a timelock past a month is called extreme, and says whether anything could
   assert.match(canUndo.note, /UNANIMOUS FAST-PATH FORWARD/);
 
   // No executor at all: nothing to forward through.
-  assert.match(set({ executor: ethers.ZeroAddress }).note, /THIS IS PERMANENT/);
+  assert.match(set({ executor: viem.zeroAddress }).note, /THIS IS PERMANENT/);
 
   // An executor whose fast path is OFF. This used to be told a unanimous
   // forward could undo it, because the test was executor-presence only — but
@@ -497,12 +501,12 @@ test('each executor risk gets its own badge, and the locking one says DO NOT SIG
 test('clearing the executor under a live timelock is called what it is: stranding the queue', () => {
   // Audit M-3. cancelQueued is onlySelf, so with no executor a cancel is itself
   // queued for the full delay and matures no earlier than what it means to stop.
-  const live = txKind(prop({ target: VAULT, callData: ms('setExecutor', [ethers.ZeroAddress]) }), vault({ delay: 86400 }));
+  const live = txKind(prop({ target: VAULT, callData: ms('setExecutor', [viem.zeroAddress]) }), vault({ delay: 86400 }));
   assert.equal(live.label, 'SET EXECUTOR · STRANDS THE QUEUE');
   assert.equal(live.warn, true);
   assert.match(live.note, /NOTHING CAN STOP IT/);
   // With no timelock there is no window to strand, so it is an ordinary change.
-  const none = txKind(prop({ target: VAULT, callData: ms('setExecutor', [ethers.ZeroAddress]) }), vault({ delay: 0 }));
+  const none = txKind(prop({ target: VAULT, callData: ms('setExecutor', [viem.zeroAddress]) }), vault({ delay: 0 }));
   assert.equal(none.label, 'SET EXECUTOR');
   assert.match(none.note, /REMOVES THE VAULT'S EXECUTOR/);
 });
@@ -672,7 +676,7 @@ test('a self-call the wallet has no function for is a nonce burn that reports su
 });
 
 test('every selector the wallet really answers is known, including the three the fallback handles', () => {
-  msIface.forEachFunction(f => assert.equal(isKnownMultisigSelector(f.selector), true, `${f.name} is not recognised`));
+  MULTISIG_ABI.filter(f => f.type === 'function').forEach(f => assert.equal(isKnownMultisigSelector(viem.toFunctionSelector(f)), true, `${f.name} is not recognised`));
   // ERC-721/1155 receivers — answered for real, not swallowed.
   ['0x150b7a02', '0xf23a6e61', '0xbc197c81'].forEach(s => assert.equal(isKnownMultisigSelector(s), true));
   assert.equal(isKnownMultisigSelector('0xdeadbeef'), false);
@@ -703,7 +707,7 @@ const LISTING_ABI = [
   { type: 'function', name: 'approve', stateMutability: 'nonpayable',
     inputs: [{ type: 'address' }, { type: 'uint256' }], outputs: [] },
 ];
-const listingIface = new ethers.Interface(LISTING_ABI);
+const listingIface = coder(LISTING_ABI);
 const indexAt = (addr, abi) => indexAbiSelectors(`1:${addr.toLowerCase()}`, abi || LISTING_ABI);
 
 test('a verified target names its own function and decodes what it was given', () => {
@@ -764,7 +768,7 @@ test('a function name out of a third-party ABI cannot reach a label as markup', 
   // Solidity identifier. Should is not a guarantee worth a stored XSS.
   const evil = [{ type: 'function', name: '<img src=x onerror=alert(1)>', inputs: [], outputs: [] }];
   indexAt(BOB, evil);
-  const sel = ethers.id('<img src=x onerror=alert(1)>()').slice(0, 10);
+  const sel = viem.keccak256(viem.stringToHex('<img src=x onerror=alert(1)>()')).slice(0, 10);
   const k = txKind(prop({ target: BOB, callData: sel }), vault());
   assert.ok(!/[<>]/.test(k.label), `raw markup reached the label: ${k.label}`);
   assert.ok(!k.note.includes('<img'), 'raw markup reached the note');
@@ -785,11 +789,11 @@ test('a selector is hashed from the canonical signature, tuples expanded', () =>
   assert.equal(abiTypeSig({ type: 'uint256' }), 'uint256');
   assert.equal(abiTypeSig({ type: 'tuple', components: [{ type: 'address' }, { type: 'uint256' }] }), '(address,uint256)');
   assert.equal(abiTypeSig({ type: 'tuple[]', components: [{ type: 'bool' }] }), '(bool)[]');
-  // Round-trip against ethers' own hashing, which is what a chain would use.
+  // Round-trip against viem's own hashing, which is what a chain would use.
   const abi = [{ type: 'function', name: 'list', inputs: [
     { name: 'o', type: 'tuple', components: [{ name: 'a', type: 'address' }, { name: 'p', type: 'uint256' }] }], outputs: [] }];
   indexAt(BOB, abi);
-  const data = new ethers.Interface(abi).encodeFunctionData('list', [[ALICE, 5n]]);
+  const data = coder(abi).encodeFunctionData('list', [[ALICE, 5n]]);
   assert.equal(txKind(prop({ target: BOB, callData: data }), vault()).label, 'CALL list');
   indexAt(BOB);
 });

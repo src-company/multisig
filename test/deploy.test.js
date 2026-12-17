@@ -56,12 +56,14 @@ const NEEDED = [
   // point is that what it calls escapes the address into an onclick, which is
   // the real copyBtn/jstr pair or it is nothing.
   'jstr', 'copyBtn',
-  'renderDeployOverlay',
+  'renderDeployOverlay', 'codeAt',
 ];
 
 // Deliberately hand-written, all of them. CHAINS and MULTISIG_ABI are multi-line
-// literals that grab() cannot lift, and the two ethers helpers below are stood in
-// for so that what is being asserted is the dapp's arithmetic and not ethers'.
+// literals that grab() cannot lift, and the viem helpers below are stood in for
+// so that what is being asserted is the dapp's arithmetic and not viem's. The
+// chain reads hand straight to the reader each test passes, which is what the
+// test controls.
 const sandbox = {
   console,
   setTimeout,
@@ -75,16 +77,17 @@ const sandbox = {
   chainIcon: () => '',
   fmtD: s => `${s}s`,
   fmtGasShort: w => `${w} wei`,
-  ethers: {
+  viem: {
     keccak256: () => '0x' + 'cd'.repeat(32),
     // Enough of a CREATE2 to be observable: every fourth candidate wins the 00
     // prefix the miner is looking for, so which one it settles on is a fact the
     // test can assert rather than a hash it has to precompute.
-    getCreate2Address: (f, salt) => {
+    getContractAddress: ({ salt }) => {
       const n = Number(BigInt(salt) & 0xffn);
       return '0x' + (n % 4 === 0 ? '00' : '11') + String(n).padStart(38, '0');
     },
-    Contract: function (addr, abi, rp) { return rp.contract; },
+    getCode: (reader, { address }) => reader.getCode(address),
+    getBlockNumber: reader => reader.getBlockNumber(),
   },
 };
 vm.createContext(sandbox);

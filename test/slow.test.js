@@ -45,24 +45,33 @@ function grab(name) {
 const sandbox = { console: { ...console, warn() {}, error() {} } };
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 
 // The allowance buildSlowOutbound reads is the one thing here that comes off
 // chain, and it is the input every branch below turns on. A runner that answers
-// one `eth_call` is the whole stub: ethers only needs somewhere to send it.
+// one `eth_call` is the whole stub: viem only needs somewhere to send it.
 let ALLOWANCE = 0n;
 vm.runInContext(`globalThis.provider = {
-  call: async () => globalThis.ethers.AbiCoder.defaultAbiCoder().encode(['uint256'], [globalThis.__allowance]),
-  resolveName: async n => n,
+  request: async ({ method }) => {
+    if (method !== 'eth_call') throw new Error('unexpected ' + method);
+    return viem.encodeAbiParameters([{ type: 'uint256' }], [globalThis.__allowance]);
+  },
 };`, sandbox);
 Object.defineProperty(sandbox, '__allowance', { get: () => ALLOWANCE });
 
-const NEED = ['SLOW_ADDRESS', 'SLOW_ABI', 'slowIface', 'ERC20_ABI', 'erc20Iface', 'MULTISIG_ABI', 'msIface', 'fmtDelay', 'buildSlowOutbound'];
+const NEED = ['SLOW_ADDRESS', 'SLOW_ABI', 'ERC20_ABI', 'MULTISIG_ABI', 'fmtDelay', 'buildSlowOutbound'];
 vm.runInContext(NEED.map(grab).join('\n') + '\n' + NEED.map(n => `globalThis[${JSON.stringify(n)}] = ${n};`).join('\n'), sandbox);
 for (const n of NEED) if (sandbox[n] === undefined) throw new Error(`slow.test.js: '${n}' lifted as undefined — grab() matched the wrong thing.`);
 
-const { ethers, buildSlowOutbound, slowIface, erc20Iface, msIface, SLOW_ADDRESS } = sandbox;
+const { viem, buildSlowOutbound, SLOW_ABI, ERC20_ABI, MULTISIG_ABI, SLOW_ADDRESS } = sandbox;
+// Calldata decoding by name over a parsed ABI, refusing any other function.
+const iface = (abi) => ({
+  decodeFunctionData(name, data) { const d = viem.decodeFunctionData({ abi, data }); assert.equal(d.functionName, name); return d.args; },
+  parseTransaction({ data }) { const d = viem.decodeFunctionData({ abi, data }); return { name: d.functionName, args: d.args }; },
+});
+const slowIface = iface(SLOW_ABI), erc20Iface = iface(ERC20_ABI), msIface = iface(MULTISIG_ABI);
 
 const TOKEN = '0xdAC17F958D2ee523a2206206994597C13D831ec7';   // mainnet USDT
 const TO    = '0xbbBBbb00000000000000000000000000000000bb';
@@ -91,13 +100,13 @@ const named = c => {
 test('ETH goes as value, with the zero address as the token and a zero amount', async () => {
   // SLOW reads msg.value for the native asset; passing the amount in both places
   // would be a second, unfunded figure that has to agree with the first.
-  const out = await build({ tokenInfo: { address: ethers.ZeroAddress, symbol: 'ETH', decimals: 18 } });
+  const out = await build({ tokenInfo: { address: viem.zeroAddress, symbol: 'ETH', decimals: 18 } });
   assert.equal(out.target, SLOW_ADDRESS);
   assert.equal(out.value, AMT.toString());
   assert.ok(!out.batched, 'an ETH deposit needs no approve and so needs no batch');
   const p = slowIface.parseTransaction({ data: out.data });
   assert.equal(p.name, 'depositTo');
-  assert.equal(p.args[0], ethers.ZeroAddress);
+  assert.equal(p.args[0], viem.zeroAddress);
   assert.equal(p.args[1], TO);
   assert.equal(p.args[2], 0n, 'the amount argument must be zero — SLOW takes it from msg.value');
 });

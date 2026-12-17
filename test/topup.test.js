@@ -26,7 +26,7 @@
 //                     read lands. An amount typed before that arrived used to be
 //                     erased by the answer.
 //
-// Real ethers, because formatUnits is where the scaling actually happens and a
+// Real viem, because formatUnits is where the scaling actually happens and a
 // stand-in for it would be this suite testing its own opinion of what a wei is.
 
 const { test } = require('node:test');
@@ -100,8 +100,9 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 
 const handOut = NEEDED.map(n => `globalThis[${JSON.stringify(n)}] = ${n};`).join('\n');
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + handOut, sandbox);
@@ -109,7 +110,7 @@ for (const n of NEEDED) {
   if (sandbox[n] === undefined) throw new Error(`topup.test.js: '${n}' lifted as undefined — grab() matched the wrong thing.`);
 }
 
-const { TOPUP_GAS, topUpSpendable, fillTopUpPct, onTopUpAmount, ethers } = sandbox;
+const { TOPUP_GAS, topUpSpendable, fillTopUpPct, onTopUpAmount, viem } = sandbox;
 
 const GWEI = 1000000000n;
 const ETH = 1000000000000000000n;
@@ -130,7 +131,7 @@ test('the native MAX leaves the fee for its own transfer behind', () => {
   const kept = TOPUP_GAS * price * 2n;                 // 21000 gas, doubled for headroom
   assert.equal(topUpSpendable(String(ETH), true, String(price)), ETH - kept);
   // The reserve is a real amount, not a rounding: at 2 gwei it is 0.000084 ETH.
-  assert.equal(ethers.formatUnits(kept, 18), '0.000084');
+  assert.equal(viem.formatUnits(kept, 18), '0.000084');
 });
 
 test('the reserve tracks the price, so a busy chain holds back more than a quiet one', () => {

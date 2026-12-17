@@ -307,7 +307,7 @@ Findings and their dispositions are tracked in [`SECURITY.md`](SECURITY.md). The
 
 The dapp in [`dapp/`](dapp/) is static. Open `dapp/index.html` over any HTTP
 server and it runs — nothing is compiled, bundled or transpiled, and there is no
-package tree. ethers is vendored beside it.
+package tree. viem is vendored beside it.
 
 It runs on all eight deployed chains, reads balances and Chainlink prices per
 chain, and coordinates proposals and signatures off-chain through a self-hosted

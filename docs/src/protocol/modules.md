@@ -432,7 +432,7 @@ elliptic curves. Here is how it measures up.
   - cross-language test vectors at heights 0, 1, 3 and 5;
   - differential fuzzing of the assembly against plain Solidity on arbitrary
     inputs (`HashSigDifferentialTest`);
-  - JS keccak checked against ethers.
+  - JS keccak checked against viem.
 
   What is still missing: an external audit and formal verification of the
   verifier against its spec. Both are required before mainnet.
@@ -514,7 +514,7 @@ Set `SALT` (bytes32) to choose a different address.
 ### Signing in the browser
 
 `dapp/hashsig.js` is the browser signer and verifier. It is not wired into the
-interface yet. It defines a `HashSig` global next to the vendored ethers:
+interface yet. It defines a `HashSig` global next to the vendored viem:
 
 ```js
 const key = HashSig.generate({ height: 10 });        // 1024 signatures, ~6 s

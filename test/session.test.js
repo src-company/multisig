@@ -84,11 +84,14 @@ function sessionCtx({ sign, post } = {}) {
   vm.createContext(ctx);
   for (const name of ['EIP712_DOMAIN', 'EIP712_SESSION_TYPES', 'normalizeSigV', 'SESSION_PROOF_WINDOW_MS',
     '_session', '_sessionInFlight', '_sessionDeclinedBy', 'SESSION_RETRY_MS',
-    '_sessionFailedAt', 'sessionToken', 'sigsReadable', 'ensureSession'])
+    '_sessionFailedAt', 'sessionToken', 'sigsReadable', 'ensureSession', 'eip712', 'errLayer', 'walletRejected'])
     vm.runInContext(grabApp(name), ctx);
   vm.runInContext('globalThis.ensureSession = ensureSession; globalThis.sessionToken = sessionToken; globalThis.sigsReadable = sigsReadable;', ctx);
   ctx._connectedAddress = ME;
-  ctx._signer = { signTypedData: async (...args) => { prompts.push(args); return sign ? sign(prompts.length) : SIG; } };
+  // viem's signTypedData hands the typed data to the wallet client; the stand-in
+  // client records it and answers with a signature.
+  ctx.viem = { signTypedData: (client, typedData) => client.signTypedData(typedData) };
+  ctx._signer = { signTypedData: async (typedData) => { prompts.push(typedData); return sign ? sign(prompts.length) : SIG; } };
   ctx.pgFetch = async (p, init, base) => {
     posts.push({ p, base, body: JSON.parse(init.body) });
     return (post && post(posts.length)) || { ok: true, text: async () => JSON.stringify({ token: 'tok' + posts.length, exp: Math.floor(Date.now() / 1000) + 3600 }) };
@@ -96,7 +99,7 @@ function sessionCtx({ sign, post } = {}) {
   return { ctx, prompts, posts };
 }
 
-const rejection = () => Object.assign(new Error('user rejected action'), { code: 'ACTION_REJECTED' });
+const rejection = () => Object.assign(new Error('User rejected the request.'), { code: 4001 });
 const blip = () => new Error('No matching key. session topic doesn\'t exist');
 
 test('a minted session is held, and is what makes the signature bytes readable', async () => {
@@ -226,7 +229,8 @@ test('the session proof names an address and a chain, and never a vault', async 
   // exactly this, and verifies the request against what was signed.
   const { ctx, prompts, posts } = sessionCtx();
   await ctx.ensureSession();
-  const [domain, types, value] = prompts[0];
+  const { domain, types, primaryType, message: value } = prompts[0];
+  assert.equal(primaryType, 'Session');
   assert.deepEqual(Object.keys(types), ['Session']);
   assert.deepEqual(types.Session.map(f => f.name), ['address', 'issuedAt']);
   assert.equal(domain.chainId, 1);

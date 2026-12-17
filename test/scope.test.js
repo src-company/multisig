@@ -197,7 +197,7 @@ const GLOBALS = new Set((
   'getComputedStyle performance crypto atob btoa structuredClone queueMicrotask ' +
   'Node Element HTMLElement Image FormData Blob File Headers Request Response ' +
   // Loaded before the app's own script, from files this repo vendors.
-  'ethers'
+  'viem ox'
 ).split(/\s+/));
 
 const KEYWORD = /^(if|for|while|switch|catch|return|typeof|new|delete|void|in|of|do|else|case|function|await|async|throw|try|class|const|let|var|instanceof|yield|this|super|break|continue|finally|default|export|import|extends|static|get|set|true|false|null)$/;

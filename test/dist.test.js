@@ -91,9 +91,8 @@ const NEEDED = [
   'FACTORY', 'IMPLEMENTATION', 'TIMELOCK_EXECUTOR', 'WSTETH_ADDRESS',
   'WEINS', 'WNS_ID_REGISTRAR', 'WNS_ID_PARENT', 'WNS_ID_SUFFIX',
   'MAX_SAFE_THRESHOLD', 'DELAY_SANE_MAX', 'SLOW_ADDRESS',
-  'MULTISIG_ABI', 'msIface', 'TIMELOCK_EXECUTOR_ABI', 'tlIface',
-  'ERC20_ABI', 'erc20Iface', 'SLOW_ABI', 'slowIface',
-  'WEINS_ABI', 'weinsIface', 'wnsRegIface',
+  'MULTISIG_ABI', 'TIMELOCK_EXECUTOR_ABI', 'ERC20_ABI', 'SLOW_ABI',
+  'WEINS_ABI', 'WNS_REG_ABI', 'decodeCall', 'isAddress',
   'SEL', 'SEL_RE', 'selOf',
   // which contract a selector names, and on which chains it exists
   'STAKE_CHAIN_ID', 'WNS_CHAIN_ID', 'SLOW_CHAINS', 'slowOnChain',
@@ -126,10 +125,11 @@ function load(file, label) {
   };
   sandbox.globalThis = sandbox;
   sandbox.window = sandbox;
+  sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
   vm.createContext(sandbox);
   // The bundle the page loads, from beside the file under test — so the built
   // copy is exercised against the built library, exactly as the browser gets it.
-  vm.runInContext(fs.readFileSync(path.join(path.dirname(file), 'ethers.slim.min.js'), 'utf8'), sandbox);
+  vm.runInContext(fs.readFileSync(path.join(path.dirname(file), 'viem.min.js'), 'utf8'), sandbox);
   const handOut = NEEDED.map(n => `globalThis[${JSON.stringify(n)}] = ${n};`).join('\n');
   vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + handOut, sandbox);
   for (const n of NEEDED) {
@@ -150,7 +150,8 @@ const MARKED = '0x1111' + '22'.repeat(18);
 // Built once against the source's interfaces. Both copies decode the same bytes,
 // which is the point — if the built copy's ABI differed, it would decode these
 // differently or not at all, and that is the failure this is looking for.
-const ms = (fn, args) => src.msIface.encodeFunctionData(fn, args);
+const enc = (abi, functionName, args) => src.viem.encodeFunctionData({ abi, functionName, args });
+const ms = (fn, args) => enc(src.MULTISIG_ABI, fn, args);
 const vault = o => Object.assign({
   address: VAULT, ownerCount: 3, threshold: 2, delay: 86400,
   executor: '0x00000000a72A30AdBf38e14d36BCE2610ec3973F', fastPath: false, queue: [],
@@ -166,8 +167,8 @@ const CASES = [
   ['txKind', [prop({ target: VAULT }), vault()]],
   ['txKind', [prop({ target: '0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0', rawValue: '5' }), vault()]],
   ['txKind', [prop({ target: '0x000000000e8CB9ed9DC2114d79d9215eacb9cB07', rawValue: '1' }), vault()]],
-  ['txKind', [prop({ target: TOKEN, callData: src.erc20Iface.encodeFunctionData('transfer', [BOB, 1n]) }), vault()]],
-  ['txKind', [prop({ target: TOKEN, callData: src.erc20Iface.encodeFunctionData('approve', [BOB, 2n ** 256n - 1n]) }), vault()]],
+  ['txKind', [prop({ target: TOKEN, callData: enc(src.ERC20_ABI, 'transfer', [BOB, 1n]) }), vault()]],
+  ['txKind', [prop({ target: TOKEN, callData: enc(src.ERC20_ABI, 'approve', [BOB, 2n ** 256n - 1n]) }), vault()]],
   ['txKind', [prop({ target: VAULT, callData: ms('addOwner', [BOB]) }), vault()]],
   ['txKind', [prop({ target: VAULT, callData: ms('removeOwner', [ALICE, BOB]) }), vault({ ownerCount: 2 })]],
   ['txKind', [prop({ target: VAULT, callData: ms('setThreshold', [1]) }), vault()]],
@@ -184,9 +185,9 @@ const CASES = [
   ['txKind', [prop({ target: VAULT, callData: '0xdeadbeef', nonce: 12 }), vault()]],
   ['txKind', [prop({ target: BOB, callData: '0xdeadbeef' }), vault()]],
   ['txKind', [prop({ target: '0x53745292f0d30d68204a63002C17bDa16C772bf7',
-                     callData: src.wnsRegIface.encodeFunctionData('register', [BigInt(src.WNS_ID_PARENT), 'alice']) }), vault()]],
+                     callData: enc(src.WNS_REG_ABI, 'register', [BigInt(src.WNS_ID_PARENT), 'alice']) }), vault()]],
   ['txKind', [prop({ target: '0x53745292f0d30d68204a63002C17bDa16C772bf7',
-                     callData: src.wnsRegIface.encodeFunctionData('register', [1234n, 'alice']) }), vault()]],
+                     callData: enc(src.WNS_REG_ABI, 'register', [1234n, 'alice']) }), vault()]],
   ['txKind', [prop({ callData: '0xzz' }), vault()]],
   ['txKind', [prop({ rawValue: '1.5' }), vault()]],
 
@@ -276,7 +277,7 @@ test('the vendored libraries are copied, not processed', () => {
   // These are already minified and are not this project's code. A build that
   // rewrote them would be rewriting the signing library, which is the one thing
   // in the tree that must arrive byte-for-byte.
-  for (const f of ['ethers.slim.min.js', 'walletconnect.min.js', 'coinbase.min.js']) {
+  for (const f of ['viem.min.js', 'walletconnect.min.js', 'coinbase.min.js']) {
     assert.deepEqual(
       fs.readFileSync(path.join(DIST, f)), fs.readFileSync(path.join(DAPP, f)),
       `${f} differs between dapp/ and dist/`);

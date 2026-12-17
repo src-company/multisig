@@ -12,7 +12,7 @@
 // carrying bytes nobody has seen contradicted.
 //
 // So the assertions below do not check what parseCxArg returns. They encode its
-// output with the real ethers bundle this page ships and decode it back, which
+// output with the real viem bundle this page ships and decode it back, which
 // is the only question that matters: is what lands in the calldata what was
 // asked for. Two of the three defects this suite covers were invisible to a
 // return-value check — `['true','false']` looks plausible until BooleanCoder
@@ -61,27 +61,28 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
 // The bundle the browser loads, so the coders under test are the shipped ones.
-vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 
 const handOut = NEEDED.map(n => `globalThis[${JSON.stringify(n)}] = ${n};`).join('\n');
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + handOut, sandbox);
 for (const n of NEEDED) {
   if (sandbox[n] === undefined) throw new Error(`cxargs.test.js: '${n}' lifted as undefined — grab() matched the wrong thing.`);
 }
-const { ethers, parseCxArg } = sandbox;
+const { viem, parseCxArg } = sandbox;
 
 // Encode through the real coders and read it straight back. `roundTrip` is what
 // the vault would actually see.
-const IFACE = new ethers.Interface([
+const ABI = viem.parseAbi([
   'function one(bool a)',
   'function many(bool[] a)',
   'function words(string[] a)',
   'function nums(uint256[] a)',
 ]);
 const roundTrip = (fn, type, raw) =>
-  IFACE.decodeFunctionData(fn, IFACE.encodeFunctionData(fn, [parseCxArg(raw, type)]))[0];
+  viem.decodeFunctionData({ abi: ABI, data: viem.encodeFunctionData({ abi: ABI, functionName: fn, args: [parseCxArg(raw, type)] }) }).args[0];
 
 // ── bool ──────────────────────────────────────────────────────────
 
@@ -110,7 +111,7 @@ test('a bool that is neither is refused rather than read as false', () => {
 
 test('a bool[] written as a comma list encodes each element, not each element\'s truthiness', () => {
   // The comma fallback returned an array of STRINGS, and ethers' BooleanCoder
-  // is `writer.writeValue(r ? 1 : 0)` — a plain truthiness test, under which
+  // (which this page used to ship) is `writer.writeValue(r ? 1 : 0)` — a plain truthiness test, under which
   // the non-empty string "false" is true. So `true,false` set BOTH flags.
   assert.deepEqual([...roundTrip('many', 'bool[]', 'true,false')], [true, false]);
   assert.deepEqual([...roundTrip('many', 'bool[]', 'false,false')], [false, false]);

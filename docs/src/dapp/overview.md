@@ -17,7 +17,7 @@ app, its database and its operator all disappear.
 | `docs.html`               | In-app documentation, rendered client-side, tab-addressable by URL hash           |
 | `wallet.js`               | Wallet connection, and `.wei`/`.gwei`/`.eth` name resolution                       |
 | `wallet.css`              | Styles for the connection UI                                                      |
-| `ethers.min.js`           | Vendored ethers v6 — no CDN, so the app runs from a local file or an offline host  |
+| `viem.min.js`             | Vendored viem subset — no CDN, so the app runs from a local file or an offline host |
 | `walletconnect.min.js`    | Vendored WalletConnect, ~635 KB, injected on demand rather than on load           |
 
 There is no framework and no bundler. The tradeoff is deliberate: a wallet client
