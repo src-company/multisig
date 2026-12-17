@@ -21,17 +21,21 @@
 // EIP-7702 accounts cannot be locked down (their EOA key stays ECDSA); do not
 // offer the upgrade plan to them.
 //
-// Depends on the vendored ethers (AbiCoder, Interface, TypedDataEncoder,
-// keccak256) and, for packEcdsa, on dapp/hashsig.js.
+// Depends on the vendored viem (ABI encoding, EIP-712 hashing, keccak256) and
+// its companion ox global (synchronous signature recovery), loaded before this
+// file, and, for packEcdsa, on dapp/hashsig.js.
 
 (function (root) {
   'use strict';
 
-  const KEY_TUPLE = 'tuple(address verifier, bytes publicKey)';
-  const STORED_KEY_TUPLE = 'tuple(address verifier, bytes32 id, bytes publicKey, bytes32 codehash)';
-  const SIG_TUPLE = 'tuple(uint256 key, bytes signature)';
+  if (!root.viem || !root.ox) throw new Error('PQExec: load the vendored viem bundle first');
+  const viem = root.viem;
 
-  const ABI = [
+  const KEY_TUPLE = '(address verifier, bytes publicKey)';
+  const STORED_KEY_TUPLE = '(address verifier, bytes32 id, bytes publicKey, bytes32 codehash)';
+  const SIG_TUPLE = '(uint256 key, bytes signature)';
+
+  const ABI = viem.parseAbi([
     'function configure(' + KEY_TUPLE + '[] keys, uint16 threshold, address[] ecdsaSigners, uint16 ecdsaThreshold)',
     'function execute(address multisig, address target, uint256 value, bytes data, uint48 deadline, uint64 minGas, ' + SIG_TUPLE + '[] sigs, bytes ecdsa)',
     'function executeQueued(address multisig, address target, uint256 value, bytes data, uint32 nonce, uint32 epoch, uint48 deadline, uint64 minGas)',
@@ -65,10 +69,10 @@
     'event Cancelled(address indexed multisig, bytes32 indexed hash)',
     'event WalletCancelled(address indexed multisig, bytes32 indexed txHash)',
     'event WalletLocked(address indexed multisig, uint256 ownersRemoved)',
-  ];
+  ]);
 
   // The wallet functions the plans call (src/Multisig.sol).
-  const WALLET_ABI = [
+  const WALLET_ABI = viem.parseAbi([
     'function batch(address[] targets, uint256[] values, bytes[] datas)',
     'function setExecutor(address executor)',
     'function addOwner(address owner)',
@@ -79,11 +83,11 @@
     'function threshold() view returns (uint16)',
     'function delay() view returns (uint32)',
     'function executor() view returns (address)',
-  ];
+  ]);
 
-  const FACTORY_ABI = [
+  const FACTORY_ABI = viem.parseAbi([
     'function createWithCalls(address[] owners, uint32 delay, uint256 threshold, address executor, uint256 salt, address[] targets, uint256[] values, bytes[] datas) returns (address)',
-  ];
+  ]);
 
   const MAX_KEYS = 32;
   // Post-quantum signatures per bundle (PQExecutor.MAX_THRESHOLD): an SLH-DSA
@@ -91,18 +95,9 @@
   // most 2^24 gas (EIP-7825).
   const MAX_THRESHOLD = 12;
 
-  function ethers() {
-    if (!root.ethers) throw new Error('PQExec: ethers not loaded');
-    return root.ethers;
-  }
-
-  function coder() {
-    return ethers().AbiCoder.defaultAbiCoder();
-  }
-
   /** The id PQExecutor gives a key: keccak256(abi.encode(verifier, publicKey)). */
   function keyId(verifier, publicKey) {
-    return ethers().keccak256(coder().encode(['address', 'bytes'], [verifier, publicKey]));
+    return viem.keccak256(viem.encodeAbiParameters([{ type: 'address' }, { type: 'bytes' }], [verifier, publicKey]));
   }
 
   /**
@@ -141,12 +136,11 @@
     const signers = p.ecdsaSigners ? sortAddresses(p.ecdsaSigners) : [];
     const et = p.ecdsaThreshold || 0;
     if (et > signers.length || (et === 0 && signers.length) || signers.length > MAX_KEYS) throw new Error('PQExec: bad ECDSA threshold');
-    const iface = new (ethers().Interface)(ABI);
     return {
       keys,
-      data: iface.encodeFunctionData('configure', [
+      data: viem.encodeFunctionData({ abi: ABI, functionName: 'configure', args: [
         keys.map((k) => ({ verifier: k.verifier, publicKey: k.publicKey })), threshold, signers, et,
-      ]),
+      ] }),
     };
   }
 
@@ -225,8 +219,22 @@
     return out.sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
   }
 
+  // Synchronous recovery (viem's is async), so the verifiers below stay plain loops.
+  function recoverAddress(digest, signature) {
+    return root.ox.Secp256k1.recoverAddress({ payload: digest, signature: root.ox.Signature.fromHex(signature) });
+  }
+
   function hashTyped(t) {
-    return ethers().TypedDataEncoder.hash(t.domain, t.types, t.message);
+  // viem hashes a `bytes` value that is not hex as its UTF-8 text, and pads an
+  // odd-length one, where ethers (and the contracts' callers) refused both. A
+  // malformed row must fail to produce a digest, not produce a different one.
+  (function walk(type, v) {
+    const arr = /^(.*)\[\d*\]$/.exec(type);
+    if (arr) return v.forEach((x) => walk(arr[1], x));
+    if (type === 'bytes' && !/^0x([0-9a-fA-F]{2})*$/.test(v)) throw new Error('EIP-712 bytes value is not hex');
+    for (const f of t.types[type] || []) walk(f.type, v[f.name]);
+  })(t.primaryType, t.message);
+    return viem.hashTypedData(t);
   }
 
   // ── the safe default ──────────────────────────────────────────────────
@@ -263,13 +271,12 @@
     const cfg = configureData({
       keys: p.keys, threshold: p.threshold, ecdsaSigners: p.ecdsaSigners, ecdsaThreshold: p.ecdsaThreshold,
     });
-    const iface = new (ethers().Interface)(FACTORY_ABI);
     return {
       to: p.factory,
       keys: cfg.keys,
-      data: iface.encodeFunctionData('createWithCalls', [
+      data: viem.encodeFunctionData({ abi: FACTORY_ABI, functionName: 'createWithCalls', args: [
         [p.executor], p.walletDelay || 0, 1, p.executor, walletSalt(p), [p.executor], [0], [cfg.data],
-      ]),
+      ] }),
     };
   }
 
@@ -302,22 +309,20 @@
     const ecdsaThreshold = p.ecdsaThreshold || p.walletThreshold;
     if (!ecdsaThreshold) throw new Error('PQExec: the safe default is hybrid; pass walletThreshold or ecdsaThreshold');
     const cfg = configureData({ keys: p.keys, threshold: p.threshold, ecdsaSigners, ecdsaThreshold });
-    const w = new (ethers().Interface)(WALLET_ABI);
-    const x = new (ethers().Interface)(ABI);
     const targets = [], datas = [];
     const call = (to, data) => { targets.push(to); datas.push(data); };
     call(p.executor, cfg.data);
-    call(p.wallet, w.encodeFunctionData('setExecutor', [p.executor]));
+    call(p.wallet, viem.encodeFunctionData({ abi: WALLET_ABI, functionName: 'setExecutor', args: [p.executor] }));
     // The executor locks the wallet from LIVE state (it reads getOwners()
     // itself), so an owner list left short in this proposal cannot leave
     // anyone behind with sole ECDSA control — and cancels the pending
     // wallet-queue entries in the same call.
-    call(p.executor, x.encodeFunctionData('lockSelf', [ascending(p.pending)]));
+    call(p.executor, viem.encodeFunctionData({ abi: ABI, functionName: 'lockSelf', args: [ascending(p.pending)] }));
     return {
       to: p.wallet,
       value: 0,
       keys: cfg.keys,
-      data: w.encodeFunctionData('batch', [targets, targets.map(() => 0), datas]),
+      data: viem.encodeFunctionData({ abi: WALLET_ABI, functionName: 'batch', args: [targets, targets.map(() => 0), datas] }),
     };
   }
 
@@ -384,7 +389,7 @@
       const t = keyAttestationTypedData({
         chainId: ctx.chainId, wallet: ctx.wallet, verifier: row.verifier, publicKey: row.public_key, issuedAt: Number(row.issued_at),
       });
-      const signer = ethers().verifyTypedData(t.domain, t.types, t.message, row.attestation);
+      const signer = recoverAddress(hashTyped(t), row.attestation);
       return signer.toLowerCase() === owner;
     } catch (e) {
       return false;
@@ -461,7 +466,9 @@
    * A post-quantum signature counts only for an SLH-DSA key (the scheme this
    * interface signs with), only if its stored signer is that key's id, and
    * only if it verifies; an ECDSA one only if it recovers to its stored signer
-   * and that signer is in the on-chain hybrid set. libs = { SlhDsa }.
+   * and that signer is in the on-chain hybrid set. libs = { SlhDsa }, with
+   * SlhDsa.ready already awaited: before that, verify throws, which counts
+   * every post-quantum signature as unverified.
    * Returns { pq: [{ keyIndex, signature }], ecdsa: [{ signer, signature }] }.
    */
   function verifiedSignatures(sigs, digest, state, dep, libs) {
@@ -481,7 +488,7 @@
           seenKey.add(i);
           out.pq.push({ keyIndex: i, signature: s.signature });
         } else if (s.kind === 'ecdsa') {
-          const who = ethers().recoverAddress(digest, s.signature).toLowerCase();
+          const who = recoverAddress(digest, s.signature).toLowerCase();
           if (who !== String(s.signer).toLowerCase() || !signers.includes(who) || seenSigner.has(who)) continue;
           seenSigner.add(who);
           out.ecdsa.push({ signer: who, signature: s.signature });
@@ -511,23 +518,22 @@
 
   /** Calldata to submit a proposal with a ready bundle. */
   function submitData(row, multisig, bundle) {
-    const iface = new (ethers().Interface)(ABI);
     switch (row.kind) {
       case 'execute':
-        return iface.encodeFunctionData('execute', [multisig, row.target, String(row.value), row.call_data, Number(row.deadline), Number(row.min_gas || 0), bundle.sigs, bundle.ecdsa]);
-      case 'cancel': return iface.encodeFunctionData('cancel', [multisig, row.hashes, Number(row.deadline), bundle.sigs, bundle.ecdsa]);
-      case 'cancelWallet': return iface.encodeFunctionData('cancelWallet', [multisig, row.hashes, Number(row.deadline), bundle.sigs, bundle.ecdsa]);
-      case 'lock': return iface.encodeFunctionData('lockWallet', [multisig, row.hashes || [], Number(row.deadline), bundle.sigs, bundle.ecdsa]);
+        return viem.encodeFunctionData({ abi: ABI, functionName: 'execute', args: [multisig, row.target, String(row.value), row.call_data, Number(row.deadline), Number(row.min_gas || 0), bundle.sigs, bundle.ecdsa] });
+      case 'cancel': return viem.encodeFunctionData({ abi: ABI, functionName: 'cancel', args: [multisig, row.hashes, Number(row.deadline), bundle.sigs, bundle.ecdsa] });
+      case 'cancelWallet': return viem.encodeFunctionData({ abi: ABI, functionName: 'cancelWallet', args: [multisig, row.hashes, Number(row.deadline), bundle.sigs, bundle.ecdsa] });
+      case 'lock': return viem.encodeFunctionData({ abi: ABI, functionName: 'lockWallet', args: [multisig, row.hashes || [], Number(row.deadline), bundle.sigs, bundle.ecdsa] });
       default: throw new Error('PQExec: unknown proposal kind');
     }
   }
 
   /** Calldata to release a matured execute entry (permissionless). */
   function executeQueuedData(row, multisig) {
-    return new (ethers().Interface)(ABI).encodeFunctionData('executeQueued', [
+    return viem.encodeFunctionData({ abi: ABI, functionName: 'executeQueued', args: [
       multisig, row.target, String(row.value), row.call_data, Number(row.nonce), Number(row.epoch), Number(row.deadline),
       Number(row.min_gas || 0),
-    ]);
+    ] });
   }
 
   root.PQExec = {

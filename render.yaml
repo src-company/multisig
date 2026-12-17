@@ -106,7 +106,7 @@ services:
     # same order as its input, and that every script parses, before it writes
     # anything at all.
     #
-    # Node only, no package tree. This repo vendors ethers rather than
+    # Node only, no package tree. This repo vendors viem rather than
     # installing it, and a deploy that can fail on an npm registry hiccup is a
     # deploy that can fail for reasons that have nothing to do with this project.
     staticPublishPath: ./dist
@@ -184,7 +184,7 @@ services:
       #
       # A day, not a year, and deliberately not `immutable`: the filenames carry
       # no version or content hash, so the cache cannot be busted by changing a
-      # URL. A year would mean an upgraded ethers reaching a returning visitor
+      # URL. A year would mean an upgraded viem reaching a returning visitor
       # whenever their browser felt like asking, which is not a property this app
       # should have. A day bounds that to one day and still turns the common case
       # — coming back to check a proposal — into no bytes at all.
@@ -193,7 +193,7 @@ services:
       # app's own code and have to move together: a stale wallet.js against a
       # fresh index.html is a half-deployed interface, which is worse than a
       # slow one. They keep the platform default, which revalidates.
-      - path: /ethers.slim.min.js
+      - path: /viem.min.js
         name: Cache-Control
         value: "public, max-age=86400"
       - path: /walletconnect.min.js

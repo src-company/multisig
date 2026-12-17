@@ -5,7 +5,9 @@
 // Reverse resolution is tried in this order, so .wei wins when both exist.
 const WEINS = '0x0000000000696760E15f265e828DB644A0c242EB';
 const GWEINS = '0x9D51D507BC7264d4fE8Ad1cf7Fe191933A0a81d6';
-const WEINS_ABI = ['function reverseResolve(address) view returns (string)'];
+const WEINS_ABI = viem.parseAbi(['function reverseResolve(address) view returns (string)']);
+// ENS's universal resolver on mainnet, the entry point viem's ENS actions read.
+const ENS_UNIVERSAL_RESOLVER = '0xeEeEEEeE14D718C2B47D9923Deab1335E144EeEe';
 const WC_PROJECT_ID = '1e8390ef1c1d8a185e035912a1409749';
 
 // Coinbase Smart Wallet — a passkey account with no extension and no app to
@@ -238,18 +240,34 @@ let _addChainParams = null;
 // about. The app owns this list; without it a session is built for the one chain
 // the page is currently on.
 let _wcChains = null;
-// How often a provider built here should ask the wallet whether the head moved.
-// This is what decides when `tx.wait()` reports a receipt, and ethers' default of
-// four seconds was written for a chain whose blocks take twelve. On a one-second
-// chain it means the interface stands still for up to four seconds after the
-// transaction has landed — the wait is the app's, not the chain's. The app owns
-// the number because only it knows which chain the wallet is on; 0 leaves the
-// ethers default alone.
+// How often a client built here should ask the wallet whether the head moved.
+// This is what decides when waitForTransactionReceipt reports a receipt, and
+// viem's default of four seconds was written for a chain whose blocks take
+// twelve. On a one-second chain it means the interface stands still for up to
+// four seconds after the transaction has landed — the wait is the app's, not the
+// chain's. The app owns the number because only it knows which chain the wallet
+// is on; 0 leaves the viem default alone.
+//
+// No chain is given to the client, deliberately. A client with a chain checks
+// every write against it, and this app switches chains as a matter of course —
+// a multichain deploy switches *mid-run*. The client follows whatever chain the
+// wallet is on, and the app says what it says about a wallet sitting elsewhere.
 let _pollMs = 0;
-function _browserProvider(wp) {
-  const p = new ethers.BrowserProvider(wp, 'any');
-  if (_pollMs) p.pollingInterval = _pollMs;
-  return p;
+function _walletClient(wp, account) {
+  return viem.createClient({ account, transport: viem.custom(wp, { retryCount: 0 }), pollingInterval: _pollMs || undefined });
+}
+// The account a wallet offers, asked for when it offers none yet. With `want`,
+// that account or nothing: a wallet that no longer lists it throws.
+async function _walletAccount(client, want) {
+  let accts = await viem.getAddresses(client);
+  if (!accts.length && !want) accts = await viem.requestAddresses(client);
+  if (want) {
+    const hit = accts.find(a => a.toLowerCase() === want.toLowerCase());
+    if (!hit) throw new Error('the wallet no longer offers ' + want);
+    return hit;
+  }
+  if (!accts.length) throw new Error('the wallet offered no account');
+  return accts[0];
 }
 
 // --- EIP-6963 ---
@@ -517,8 +535,8 @@ async function connectWithWallet(walletKey) {
       }
       // ...and the switch reporting success is not the same as the session having
       // an account there. WalletConnect will happily point itself at a chain the
-      // wallet never approved, and on that chain eth_accounts is empty and ethers
-      // cannot build a signer at all — so the whole connect would fail, silently,
+      // wallet never approved, and on that chain eth_accounts is empty and there
+      // is no account to sign as at all — so the whole connect would fail, silently,
       // for a chain switch. Point it back at the chain it answered on and let the
       // app say what it says about any wallet sitting elsewhere: switch to sign.
       if (walletKey === 'walletconnect') {
@@ -531,18 +549,16 @@ async function connectWithWallet(walletKey) {
       }
     }
 
-    // 'any' is load-bearing, not a default spelled out. Without it ethers detects
-    // the chain on first use and pins the provider to it, then throws
-    // NETWORK_ERROR "network changed: 1 => 8453" at everything that touches it
-    // once the wallet moves. This app switches chains as a matter of course, and a
-    // multichain deploy switches *mid-run*: the vault landed on Base, the receipt
-    // was mined, and tx.wait() threw on the way back because the provider had
-    // decided its network was a constant. The row went red over a deployed vault,
-    // the run walked on to the next chain and did the same again, and neither
-    // clone was ever recorded — the DB write sits after the throw.
-    _walletProvider = _browserProvider(walletProvider);
-    _signer = await _walletProvider.getSigner();
-    _connectedAddress = await _signer.getAddress();
+    // Chainless on purpose (see _walletClient). A client pinned to the chain it
+    // connected on would refuse everything once the wallet moves, and a
+    // multichain deploy moves it *mid-run*: under ethers that was a vault landing
+    // on Base, its receipt mined, and the wait throwing "network changed" on the
+    // way back. The row went red over a deployed vault, the run walked on to the
+    // next chain and did the same again, and neither clone was ever recorded —
+    // the DB write sits after the throw.
+    _walletProvider = _walletClient(walletProvider);
+    _connectedAddress = await _walletAccount(_walletProvider);
+    _signer = _walletClient(walletProvider, _connectedAddress);
     _walletDisplayName = _connectedAddress.slice(0,6) + '...' + _connectedAddress.slice(-4);
     _walletConnecting = false;
     const oldWP = _connectedWalletProvider;
@@ -687,33 +703,19 @@ window.connectWallet = async function() {
 // --- Name resolution ---
 const _ethRpcs = ['https://ethereum.publicnode.com','https://1rpc.io/eth','https://eth.drpc.org'];
 
-// A FallbackProvider is not self-healing, and this one names the connected
-// account: ethers marks a backend with `_lastFatalError` the first time its
-// getBlockNumber throws, never clears it, and once every backend carries one the
-// provider answers "no runners?!" to everything from then on. Built once and
-// held forever — which is what this was — that meant a single blip while the
-// page was open, a sleeping laptop or a dropped tunnel, silently killed .wei,
-// .gwei and .eth resolution for the rest of the session.
-//
-// It killed only those three. Basenames and MegaNames are read through the
-// app's own providers via window.localNames, and those DO rebuild on a wedge
-// (see makeProvider in index.html), so the account kept its Basename and lost
-// its mainnet name — the header reading as someone's Base identity everywhere,
-// permanently, with a reload the only way back. Same wedge check as the app's,
-// for the same reason and in the same shape.
+// Mainnet, for the names this file resolves itself (.wei, .gwei, .eth). Built
+// once and held: a viem fallback transport asks its RPCs in order on every
+// request and keeps no memory of an earlier failure, so a blip while the page is
+// open — a sleeping laptop, a dropped tunnel — costs that request, not the rest
+// of the session. (ethers' FallbackProvider marked a backend dead for good, and
+// this used to carry a wedge check to rebuild around that.)
 let _ethProvider = null;
 function _ethRpc() {
-  if (_ethProvider && !_ethProvider._wedged) return _ethProvider;
-  const p = new ethers.FallbackProvider(
-    _ethRpcs.map((url, i) => ({ provider: new ethers.JsonRpcProvider(url, 1, {staticNetwork:true}), priority: i + 1, stallTimeout: 2000 })), 1, { quorum: 1 }
-  );
-  const perform = typeof p._perform === 'function' ? p._perform.bind(p) : null;
-  if (perform) p._perform = async req => {
-    try { return await perform(req); }
-    catch (e) { if (/no runners/i.test((e && e.message) || '')) p._wedged = true; throw e; }
-  };
-  _ethProvider = p;
-  return p;
+  if (!_ethProvider) _ethProvider = viem.createClient({
+    // Two seconds before moving past a stalled RPC, as in makeProvider.
+    transport: viem.fallback(_ethRpcs.map((url, i) => viem.http(url, i < _ethRpcs.length - 1 ? { timeout: 2000 } : {}))),
+  });
+  return _ethProvider;
 }
 
 // The chain-local namespaces — Basenames on Base, MegaNames on MegaETH — are
@@ -790,13 +792,14 @@ function _resolveEthName(addr) {
     let silent = false;
     for (const registry of [WEINS, GWEINS]) {
       try {
-        const n = await new ethers.Contract(registry, WEINS_ABI, _ethRpc()).reverseResolve(addr);
+        const n = await viem.readContract(_ethRpc(), { address: registry, abi: WEINS_ABI, functionName: 'reverseResolve', args: [addr] });
         if (n) { name = n; break; }
       } catch (e) { silent = true; }
     }
     if (!name) {
       try {
-        const n = await _ethRpc().lookupAddress(addr);
+        // The universal resolver forward-verifies the name before returning it.
+        const n = await viem.getEnsName(_ethRpc(), { address: addr, universalResolverAddress: ENS_UNIVERSAL_RESOLVER });
         if (n) name = n;
       } catch (e) { silent = true; }
     }
@@ -849,9 +852,9 @@ async function _onAccountsChanged(accts) {
   if (_connectedAddress && next.toLowerCase() === _connectedAddress.toLowerCase()) return;
   if (!canDelegate || !_connectedWalletProvider) { window.location.reload(); return; }
   const prev = _connectedAddress;
-  _walletProvider = _browserProvider(_connectedWalletProvider);
-  _signer = await _walletProvider.getSigner();
-  _connectedAddress = await _signer.getAddress();
+  _walletProvider = _walletClient(_connectedWalletProvider);
+  _connectedAddress = await _walletAccount(_walletProvider);
+  _signer = _walletClient(_connectedWalletProvider, _connectedAddress);
   _walletDisplayName = _connectedAddress.slice(0, 6) + '...' + _connectedAddress.slice(-4);
   resolveWeiName(_connectedAddress);
   notifyDisplayUpdate();
@@ -1008,15 +1011,15 @@ window.walletInit = function(opts) {
 };
 
 // Called by the app whenever the chain under it changes, from either direction —
-// its own switcher or the wallet moving on its own. The live provider is updated
-// as well as the next one built: a wait already in flight is exactly the case
-// this is for, and a provider is not rebuilt on a chain change (deliberately, so
-// a switch mid-deploy does not throw away the run).
+// its own switcher or the wallet moving on its own. The live clients are updated
+// as well as the next ones built, because a client is not rebuilt on a chain
+// change (deliberately, so a switch mid-deploy does not throw away the run). A
+// wait already in flight keeps the interval it started with.
 window.walletSetPollMs = function(ms) {
   const n = Number(ms);
   if (!Number.isFinite(n) || n <= 0) return;
   _pollMs = n;
-  try { if (window._walletProvider) window._walletProvider.pollingInterval = n; } catch (e) {}
+  for (const c of [window._walletProvider, window._signer]) if (c) c.pollingInterval = n;
 };
 
 // Every code path here used to end in an empty catch, which collapsed three
@@ -1030,22 +1033,22 @@ function _switchErrCode(e) {
 const _rejected = c => c === 4001 || c === 'ACTION_REJECTED';
 
 // Re-derive the provider and signer against the wallet's chain as it stands now.
-// 'any' above is what keeps a moved chain from throwing, but it does not undo a
-// signer that is already mid-flight against the old one, and the deploy loop
-// needs a definite answer at a definite moment rather than a provider that will
-// notice on its own eventually. So this is the awaited version of that: cheap
-// (two provider calls, no wallet prompt), and it hands back the signer it built
+// A chainless client (above) is what keeps a moved chain from throwing, but it
+// does not undo a signer that is already mid-flight against the old one, and the
+// deploy loop needs a definite answer at a definite moment rather than a client
+// that will notice on its own eventually. So this is the awaited version of that:
+// cheap (one wallet call, no prompt), and it hands back the signer it built
 // so the caller cannot pick up the previous one by mistake.
 //
 // The account is named rather than taken as whichever one the wallet is offering,
 // and _connectedAddress is read but never written. Both halves of that are the
-// same point: this function's job is the chain, not the identity. A bare
-// getSigner() returns the *selected* account, so an account switched under us
+// same point: this function's job is the chain, not the identity. Asking the
+// wallet bare returns the *selected* account, so an account switched under us
 // mid-run would be adopted here silently — and the deploy loop's guard against
 // exactly that compares against _connectedAddress, which has not been updated
 // yet either, so it would wave through a signer for someone else and the factory
 // would revert on a salt bound to the original deployer, after the prompt was
-// approved. Naming the address makes ethers refuse instead: the previous signer
+// approved. Naming the address makes the lookup refuse instead: the previous signer
 // stays, and accountsChanged — whose business this is — gets to report the swap
 // where the operator can see it.
 // Resolves { signer } on success, { moved: true } when the wallet no longer offers
@@ -1056,16 +1059,17 @@ const _rejected = c => c === 4001 || c === 'ACTION_REJECTED';
 // stale is safer than confidently wrong.
 window.walletRebindSigner = async function() {
   if (!_connectedWalletProvider) return null;
-  const p = _browserProvider(_connectedWalletProvider);
-  let s;
+  const p = _walletClient(_connectedWalletProvider);
+  let addr;
   if (_connectedAddress) {
-    // getSigner(address) checks the address against the wallet's accounts and
+    // Named, the account is checked against the wallet's accounts and the call
     // throws if it is not among them, which is the signal wanted here.
-    try { s = await p.getSigner(_connectedAddress); }
+    try { addr = await _walletAccount(p, _connectedAddress); }
     catch (e) { return { moved: true }; }
   } else {
-    s = await p.getSigner();
+    addr = await _walletAccount(p);
   }
+  const s = _walletClient(_connectedWalletProvider, addr);
   _walletProvider = p;
   _signer = s;
   return { signer: s };

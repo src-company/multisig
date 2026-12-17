@@ -89,8 +89,8 @@ function grab(name) {
 }
 
 const NEEDED = [
-  'MULTISIG_ABI', 'msIface', 'ERC20_ABI', 'erc20Iface', 'SLOW_ABI', 'slowIface',
-  'TIMELOCK_EXECUTOR_ABI', 'tlIface', 'WEINS_ABI', 'weinsIface', 'wnsRegIface',
+  'MULTISIG_ABI', 'ERC20_ABI', 'SLOW_ABI', 'TIMELOCK_EXECUTOR_ABI', 'WEINS_ABI', 'WNS_REG_ABI',
+  'decodeCall', 'isAddress', 'eip712',
   'SEL', 'SEL_RE', 'selOf', 'SELECTOR_LABELS', 'selectorToLabel',
   // which contract a selector names: the loader labels each row against its vault
   'SLOW_ADDRESS', 'WNS_ID_REGISTRAR', 'WEINS', 'TIMELOCK_EXECUTOR', 'WNS_CHAIN_ID',
@@ -166,10 +166,11 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 
-// Recovery is ethers' and is stood in for, exactly as in sigs.test.js — what is
+// Recovery is ox's and is stood in for, exactly as in sigs.test.js — what is
 // asserted here is which rows this app counts, not the curve.
 vm.runInContext(`
   function recoverCached(digest, sig) {
@@ -177,7 +178,7 @@ vm.runInContext(`
     const addr = '0x' + sig.slice(2, 42);
     const over = '0x' + sig.slice(42, 106);
     if (over.toLowerCase() !== String(digest).toLowerCase()) return '0x' + 'de'.repeat(20);
-    return ethers.getAddress(addr);
+    return viem.getAddress(addr);
   }
 `, sandbox);
 
@@ -187,21 +188,26 @@ for (const n of NEEDED) {
   if (sandbox[n] === undefined) throw new Error(`queueload.test.js: '${n}' lifted as undefined — grab() matched the wrong thing.`);
 }
 
-const { ethers, msIface, proposalDigest, approvalPairsFor, chainCheckQueue, loadVaultQueue,
+const { viem, MULTISIG_ABI, proposalDigest, approvalPairsFor, chainCheckQueue, loadVaultQueue,
         EIP712_DOMAIN, EIP712_TYPES } = sandbox;
 
 // The vault, answering the two questions chainCheckQueue puts to it. Deliberately
 // the real aggregate3 shape — {success, returnData} — decoded by the real
-// msIface, so a change to either call's ABI fails here rather than silently
+// MULTISIG_ABI, so a change to either call's ABI fails here rather than silently
 // returning nothing.
-sandbox.getMC3 = () => ({
-  aggregate3: async (calls) => {
+const msIface = {
+  encodeFunctionData: (functionName, args = []) => viem.encodeFunctionData({ abi: MULTISIG_ABI, functionName, args }),
+  decodeFunctionData: (name, data) => sandbox.decodeCall(MULTISIG_ABI, name, data),
+  encodeFunctionResult: (name, values) => viem.encodeAbiParameters(viem.getAbiItem({ abi: MULTISIG_ABI, name }).outputs, values),
+  selector: name => viem.toFunctionSelector(viem.getAbiItem({ abi: MULTISIG_ABI, name })),
+};
+sandbox.aggregate3 = async (calls) => {
     chain.calls++;
     if (chain.down) throw new Error('rpc unreachable');
     return calls.map(c => {
       const sel = c.callData.slice(0, 10);
       try {
-        if (sel === msIface.getFunction('queued').selector) {
+        if (sel === msIface.selector('queued')) {
           const [h] = msIface.decodeFunctionData('queued', c.callData);
           // A failed sub-call still carries bytes — aggregate3 hands back the
           // revert data — and those bytes can decode. Answering '0x' here would
@@ -222,8 +228,7 @@ sandbox.getMC3 = () => ({
         return { success: true, returnData: msIface.encodeFunctionResult('approved', [ok]) };
       } catch (_) { return { success: false, returnData: '0x' }; }
     });
-  },
-});
+};
 
 // ── the database, answering whatever a test wants it to ───────────
 // ── the read session ─────────────────────────
@@ -265,9 +270,9 @@ const row = (o) => Object.assign({
   status: 'proposed', description: null, eta: 0, signatures: [],
 }, o);
 
-const digestFor = (v, t) => ethers.TypedDataEncoder.hash(
-  { ...EIP712_DOMAIN, chainId: 1, verifyingContract: v.address }, EIP712_TYPES,
-  { target: t.target, value: BigInt(t.value), data: t.call_data || '0x', nonce: t.nonce });
+const digestFor = (v, t) => viem.hashTypedData({
+  domain: { ...EIP712_DOMAIN, chainId: 1, verifyingContract: v.address }, types: EIP712_TYPES, primaryType: 'Execute',
+  message: { target: t.target, value: BigInt(t.value), data: t.call_data || '0x', nonce: t.nonce } });
 
 // Sign `t` as `who`, the way an honest client would.
 const sign = (v, t, who) => ({ signer: who, signature: fakeSig(who, digestFor(v, t)), sig_type: 'ecdsa' });
@@ -932,8 +937,10 @@ test('same-nonce cancellation actions select the displayed payload in either ord
     assert.equal(sandbox.findQueueTx(v,5),null,'ambiguous legacy nonce must fail closed');
     assert.equal(sandbox.findQueueTx(v,ref),shown);
     let requested;
-    sandbox.requireSigner=()=>({addr:A,signer:{signTypedData:async(domain,types,msg)=>{
-      requested=msg; throw new Error('stop before signing');
+    // A wallet client: viem sends the typed data to it as eth_signTypedData_v4.
+    sandbox.requireSigner=()=>({addr:A,signer:{account:{address:A,type:'json-rpc'},request:async({method,params})=>{
+      assert.equal(method,'eth_signTypedData_v4');
+      requested=JSON.parse(params[1]).message; throw new Error('stop before signing');
     }}});
     sandbox.normalizeSigV=x=>x; sandbox.flash=()=>{};
     await sandbox.prodSign(0,ref);

@@ -86,7 +86,7 @@ const NEEDED = [
   // the rest reaches the chain for an owner's code — but the whole function is
   // lifted, so a rename or a reshuffle of the branches fails here.
   'NAME_KINDS', 'nameNearMiss', '_OWNER_STATE_COLOR', 'ownerRowNote',
-  'seedYouAsOwner',
+  'seedYouAsOwner', 'isAddress',
 ];
 
 // What previewName is told to answer, keyed by the raw text of the name. A name
@@ -114,8 +114,9 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 
 const handOut = NEEDED.map(n => `globalThis[${JSON.stringify(n)}] = ${n};`).join('\n');
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + handOut, sandbox);
@@ -300,7 +301,7 @@ test('text that is neither an address nor a name is invalid, and named as such',
 });
 
 test('a mis-checksummed address is refused, because it is probably a typo', () => {
-  // ethers.isAddress rejects a mixed-case address that fails EIP-55. That is
+  // isAddress rejects a mixed-case address that fails EIP-55. That is
   // the checksum doing its job: one wrong character in an owner address is a
   // vault with an owner nobody controls.
   const mixed = '0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa';
@@ -623,7 +624,7 @@ test('the admin threshold is clamped at both ends, not just the top', () => {
 
 // ── an address that is nearly one ─────────────────────────────────
 //
-// ethers.isAddress rejects a truncated address and a mixed-case one whose
+// isAddress rejects a truncated address and a mixed-case one whose
 // checksum does not verify — which is what a chat client, an editor or a retype
 // makes of a good address. Treating those as "not an owner" and skipping the
 // line would take a five-line paste and seat four signers into an owner set that
@@ -634,11 +635,11 @@ const GOOD_SUM = '0xdAC17F958D2ee523a2206206994597C13D831ec7';
 const SHORT = '0x111111111111111111111111111111111111111';      // 39 hex characters
 
 test('the fixtures are what this section claims they are', () => {
-  // Otherwise a change in ethers turns the four tests below into tests of
+  // Otherwise a change in viem turns the four tests below into tests of
   // nothing at all, silently.
-  assert.equal(sandbox.ethers.isAddress(GOOD_SUM), true);
-  assert.equal(sandbox.ethers.isAddress(BAD_SUM), false, 'the bad-checksum fixture verifies');
-  assert.equal(sandbox.ethers.isAddress(SHORT), false);
+  assert.equal(sandbox.isAddress(GOOD_SUM), true);
+  assert.equal(sandbox.isAddress(BAD_SUM), false, 'the bad-checksum fixture verifies');
+  assert.equal(sandbox.isAddress(SHORT), false);
 });
 
 test('an address with a broken checksum lands in a row, it does not vanish', () => {

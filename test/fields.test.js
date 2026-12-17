@@ -154,12 +154,12 @@ test('a field that holds its value also has a way to write it', () => {
 
 // ── the two helpers the sweep introduced ──────────────────────────
 
-const NEEDED = ['NAME_RE', 'NAME_KINDS', 'nameNearMiss', 'loadStatusFor', 'clearAdminFields', 'renameState'];
+const NEEDED = ['NAME_RE', 'NAME_KINDS', 'nameNearMiss', 'loadStatusFor', 'clearAdminFields', 'renameState', 'isAddress'];
 const sandbox = {
   console: { ...console, warn() {}, error() {} },
   S: {},
   nameKindsHint: () => 'ENTER A NAME',
-  ethers: { isAddress: a => /^0x[0-9a-fA-F]{40}$/.test(a) },
+  viem: { isAddress: a => /^0x[0-9a-fA-F]{40}$/.test(a) },
   TextEncoder, TextDecoder, URL, setTimeout, clearTimeout,
   crypto: globalThis.crypto,
 };

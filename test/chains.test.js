@@ -74,8 +74,9 @@ const NEEDED = ['CHAINS', 'ADD_CHAIN_PARAMS', 'NETS', 'CHAIN_ICONS', 'PROD_TOKEN
 const sandbox = { console: { ...console, warn() {}, error() {} } };
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 // The icons are presentation and are defined far from the tables that name
 // them. Stubbed so the tables can be lifted without dragging in every SVG.
 for (const n of ['ETH_ICON', 'USDC_ICON', 'USDT_ICON', 'DAI_ICON', 'WBTC_ICON', 'WSTETH_ICON',
@@ -89,7 +90,7 @@ for (const n of NEEDED) {
   if (sandbox[n] === undefined) throw new Error(`chains.test.js: '${n}' lifted as undefined — grab() matched the wrong thing.`);
 }
 
-const { ethers, CHAINS, ADD_CHAIN_PARAMS, NETS, CHAIN_ICONS, PROD_TOKENS, CHAINLINK_FEEDS, SLOW_CHAINS } = sandbox;
+const { viem, CHAINS, ADD_CHAIN_PARAMS, NETS, CHAIN_ICONS, PROD_TOKENS, CHAINLINK_FEEDS, SLOW_CHAINS } = sandbox;
 const IDS = Object.keys(CHAINS).map(Number);
 
 // ── the CSP is part of the chain config ───────────────────────────
@@ -122,10 +123,9 @@ test('every RPC the app dials is a host the CSP allows', () => {
 });
 
 test('every chain carries more than one RPC, so one bad backend is not the chain', () => {
-  // makeProvider builds a FallbackProvider only when a chain has more than one
-  // backend, and ethers marks a backend fatally the first time its
-  // getBlockNumber throws and never clears it. A single-RPC chain is one blip
-  // away from being gone for the rest of the page session.
+  // makeProvider's fallback transport moves a request to the next backend when
+  // one fails. With a single RPC there is no next backend, and every blip on
+  // that one node is a failed read.
   for (const id of IDS) {
     assert.ok(CHAINS[id].rpcs.length >= 2, `chain ${id} (${CHAINS[id].name}) has ${CHAINS[id].rpcs.length} RPC(s)`);
     assert.equal(new Set(CHAINS[id].rpcs).size, CHAINS[id].rpcs.length, `chain ${id} lists the same RPC twice, which is one backend wearing two priorities`);
@@ -182,7 +182,7 @@ test('every token list leads with the native asset and names each symbol once', 
   for (const id of Object.keys(PROD_TOKENS).map(Number)) {
     const list = PROD_TOKENS[id];
     assert.ok(CHAINS[id], `PROD_TOKENS[${id}] is a chain that is not configured`);
-    assert.equal(list[0].address, ethers.ZeroAddress, `PROD_TOKENS[${id}] does not lead with the native asset`);
+    assert.equal(list[0].address, viem.zeroAddress, `PROD_TOKENS[${id}] does not lead with the native asset`);
     const syms = list.map(t => t.symbol);
     assert.equal(new Set(syms).size, syms.length, `PROD_TOKENS[${id}] lists a symbol twice: ${syms}`);
     const addrs = list.map(t => t.address.toLowerCase());
@@ -207,7 +207,7 @@ test('every price feed prices something that chain actually lists', () => {
   }
 });
 
-test('every address in both tables is EIP-55 as ethers spells it', () => {
+test('every address in both tables is EIP-55 as viem spells it', () => {
   // Not cosmetic, and not left to the runtime canonicaliser: these strings are
   // encoded as `address` arguments in one aggregate3() per chain, so a single
   // mis-cased constant throws before the call is made and blanks every holding
@@ -216,12 +216,12 @@ test('every address in both tables is EIP-55 as ethers spells it', () => {
   const bad = [];
   const check = (addr, where) => {
     let ok = false;
-    try { ok = ethers.getAddress(addr) === addr; } catch (_) {}
-    if (!ok) bad.push(`${where}: ${addr} should be ${ethers.getAddress(addr.toLowerCase())}`);
+    try { ok = viem.getAddress(addr) === addr; } catch (_) {}
+    if (!ok) bad.push(`${where}: ${addr} should be ${viem.getAddress(addr.toLowerCase())}`);
   };
   for (const id of Object.keys(PROD_TOKENS).map(Number)) {
     for (const t of PROD_TOKENS[id]) {
-      if (t.address === ethers.ZeroAddress) continue;
+      if (t.address === viem.zeroAddress) continue;
       check(t.address, `PROD_TOKENS[${id}] ${t.symbol}`);
     }
   }

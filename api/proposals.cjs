@@ -8,8 +8,32 @@ const { createHmac } = require('node:crypto');
 const { createServer } = require('node:http');
 const context = vm.createContext({ TextEncoder, TextDecoder, Uint8Array });
 context.window = context;
-vm.runInContext(fs.readFileSync(path.join(__dirname, '../dapp/ethers.slim.min.js'), 'utf8'), context);
-const ethers = context.ethers;
+vm.runInContext(fs.readFileSync(path.join(__dirname, '../dapp/viem.min.js'), 'utf8'), context);
+const { viem, ox } = context;
+// The EIP-712 digest, with the primary type found the way ethers found it: the
+// one type no other type refers to. Every type set here has exactly one.
+function typedHash(domain, types, message) {
+  const used = new Set(Object.values(types).flat().map(f => f.type.replace(/(\[\d*\])+$/, '')));
+  const roots = Object.keys(types).filter(k => !used.has(k));
+  if (roots.length !== 1) throw new Error('EIP-712 types name no single primary type');
+  return viem.hashTypedData({ domain, types, primaryType: roots[0], message });
+}
+// Synchronous, unlike viem's, and checksummed like the dapp's.
+function recoverAddress(digest, signature) {
+  return viem.getAddress(ox.Secp256k1.recoverAddress({ payload: digest, signature: ox.Signature.fromHex(signature) }));
+}
+// encode/decode by function name over a parsed ABI, as the call sites read.
+function abiCodec(abi) {
+  return {
+    abi,
+    encodeFunctionData: (functionName, args = []) => viem.encodeFunctionData({ abi, functionName, args }),
+    decodeFunctionResult: (functionName, data) => {
+      const r = viem.decodeFunctionResult({ abi, functionName, data });
+      const outs = viem.getAbiItem({ abi, name: functionName }).outputs;
+      return outs.length === 1 ? [r] : r;
+    },
+  };
+}
 // The same code that makes a handle in the dapp is what checks one here.
 const btcContext = vm.createContext({ TextEncoder, TextDecoder, Uint8Array, crypto: globalThis.crypto });
 btcContext.globalThis = btcContext;
@@ -56,7 +80,7 @@ const ZERO = '0x0000000000000000000000000000000000000000';
 // and short enough that a captured one is worthless by the time it is read. A
 // replay inside the window rewrites the same field with the same value.
 const META_WINDOW_SECONDS = 300;
-const iface = new ethers.Interface([
+const iface = abiCodec(viem.parseAbi([
   'function isOwner(address) view returns (bool)',
   'function approved(address,bytes32) view returns (bool)',
   'function threshold() view returns (uint16)',
@@ -73,8 +97,8 @@ const iface = new ethers.Interface([
   // so it is proof regardless of who sent the transaction or whether it came
   // through an executor module.
   'event ExecutionSuccess(bytes32 indexed txHash, uint256 nonce)',
-]);
-const EXECUTION_SUCCESS_TOPIC = iface.getEvent('ExecutionSuccess').topicHash;
+]));
+const EXECUTION_SUCCESS_TOPIC = viem.keccak256(viem.stringToHex('ExecutionSuccess(bytes32,uint256)'));
 const BODY_LIMIT = 72 * 1024;
 // PostgREST serialises a `numeric` column as a bare JSON number, and a wei
 // amount is routinely larger than the 2^53 a double can hold exactly. Response
@@ -130,7 +154,7 @@ async function verifyProposal(input, { getWallet, readVault }) {
   const wallet = await getWallet(input.p_wallet_id);
   check(wallet && wallet.chain_id === input.p_chain_id && /^0x[0-9a-f]{40}$/i.test(wallet.address), 'Wallet or chain does not match');
   const proposer = input.p_proposed_by.toLowerCase();
-  const hash = ethers.TypedDataEncoder.hash(
+  const hash = typedHash(
     { name: 'Multisig', version: '1', chainId: wallet.chain_id, verifyingContract: wallet.address.toLowerCase() },
     TYPES,
     { target: input.p_target.toLowerCase(), value: input.p_value, data: input.p_call_data, nonce: input.p_nonce },
@@ -139,7 +163,7 @@ async function verifyProposal(input, { getWallet, readVault }) {
   if (sigType === 'ecdsa') {
     check(/(1b|1c)$/i.test(input.p_signature), 'Noncanonical signature');
     let recovered;
-    try { recovered = ethers.recoverAddress(hash, input.p_signature); } catch (_) {}
+    try { recovered = recoverAddress(hash, input.p_signature); } catch (_) {}
     check(recovered && recovered.toLowerCase() === proposer, 'Signature does not match the proposer');
   } else {
     // A sender slot alone proves nothing. Only the vault's approved mapping does.
@@ -180,13 +204,13 @@ async function verifyMetadata(input, { getWallet, readOwner }, now = Date.now())
   const wallet = await getWallet(input.wallet_id);
   check(wallet && /^0x[0-9a-f]{40}$/i.test(wallet.address), 'Wallet does not match');
   const vault = wallet.address.toLowerCase();
-  const hash = ethers.TypedDataEncoder.hash(
+  const hash = typedHash(
     { name: 'Multisig', version: '1', chainId: wallet.chain_id, verifyingContract: vault },
     META_TYPES,
     { vault, subject: subject.toLowerCase(), value: input.value, issuedAt: input.issued_at },
   );
   let signer;
-  try { signer = ethers.recoverAddress(hash, input.signature); } catch (_) {}
+  try { signer = recoverAddress(hash, input.signature); } catch (_) {}
   check(signer, 'Signature could not be recovered');
   signer = signer.toLowerCase();
 
@@ -221,13 +245,13 @@ async function verifyPQKey(input, { getWallet, readOwner }, now = Date.now()) {
   const vault = wallet.address.toLowerCase();
   const verifier = input.verifier.toLowerCase();
   const publicKey = input.public_key.toLowerCase();
-  const hash = ethers.TypedDataEncoder.hash(
+  const hash = typedHash(
     { name: 'Multisig', version: '1', chainId: wallet.chain_id, verifyingContract: vault },
     PQ_KEY_TYPES,
     { vault, verifier, publicKey, issuedAt: input.issued_at },
   );
   let signer;
-  try { signer = ethers.recoverAddress(hash, input.signature); } catch (_) {}
+  try { signer = recoverAddress(hash, input.signature); } catch (_) {}
   check(signer, 'Signature could not be recovered');
   signer = signer.toLowerCase();
   if (!await readOwner(wallet.chain_id, vault, signer)) {
@@ -295,12 +319,12 @@ const PQ_KIND_FIELDS = {
 const PQ_ALL_FIELDS = ['nonce', 'deadline', 'min_gas', 'target', 'value', 'call_data', 'hashes'];
 // A signed gas floor above the per-transaction cap (EIP-7825) could never be met.
 const PQ_MIN_GAS_MAX = 2 ** 24;
-const pqIface = new ethers.Interface([
+const pqIface = abiCodec(viem.parseAbi([
   'function configs(address multisig) view returns (uint16 threshold, uint32 nonce, uint32 epoch, uint16 ecdsaThreshold)',
-  'function getKeys(address multisig) view returns (tuple(address verifier, bytes32 id, bytes publicKey, bytes32 codehash)[])',
+  'function getKeys(address multisig) view returns ((address verifier, bytes32 id, bytes publicKey, bytes32 codehash)[])',
   'function isEcdsaSigner(address multisig, address signer) view returns (bool)',
   'function verify(bytes publicKey, bytes32 digest, bytes signature) view returns (bool ok, uint256 oneTime)',
-]);
+]));
 
 // The proposal fields for one kind, validated and normalised. Used on the
 // request (for /pq-proposal) and on the stored row (for /pq-signature), so the
@@ -357,12 +381,12 @@ function pqDigest(f, chainId, executor, multisig) {
   const domain = { name: 'PQExecutor', version: '1', chainId, verifyingContract: executor.toLowerCase() };
   multisig = multisig.toLowerCase();
   switch (f.kind) {
-    case 'execute': return ethers.TypedDataEncoder.hash(domain, PQ_EXECUTE_TYPES, {
+    case 'execute': return typedHash(domain, PQ_EXECUTE_TYPES, {
       multisig, target: f.target, value: f.value, data: f.call_data, nonce: f.nonce, epoch: f.epoch, deadline: f.deadline,
       minGas: f.min_gas });
-    case 'cancel': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_TYPES, { multisig, hashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
-    case 'cancelWallet': return ethers.TypedDataEncoder.hash(domain, PQ_CANCEL_WALLET_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
-    case 'lock': return ethers.TypedDataEncoder.hash(domain, PQ_LOCK_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
+    case 'cancel': return typedHash(domain, PQ_CANCEL_TYPES, { multisig, hashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
+    case 'cancelWallet': return typedHash(domain, PQ_CANCEL_WALLET_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
+    case 'lock': return typedHash(domain, PQ_LOCK_TYPES, { multisig, txHashes: f.hashes, epoch: f.epoch, deadline: f.deadline });
   }
   throw new RequestError(400, 'Unsupported proposal kind');
 }
@@ -419,7 +443,7 @@ async function admitPQ(f, sig, wallet, deps, now) {
     return { digest, signer: key.id.toLowerCase(), key_index: sig.key_index };
   }
   let recovered;
-  try { recovered = ethers.recoverAddress(digest, sig.signature); } catch (_) {}
+  try { recovered = recoverAddress(digest, sig.signature); } catch (_) {}
   check(recovered, 'Signature could not be recovered');
   recovered = recovered.toLowerCase();
   if (await deps.readIsEcdsaSigner(wallet.chain_id, executor, multisig, recovered, state.block) !== true) {
@@ -490,13 +514,13 @@ async function verifyAction(input, { getProposal, readOwner }, now = Date.now())
   check(/^0x[0-9a-f]{64}$/i.test(proposal.tx_hash || ''), 'Proposal has no transaction hash');
   const vault = proposal.address.toLowerCase();
   const txHash = proposal.tx_hash.toLowerCase();
-  const hash = ethers.TypedDataEncoder.hash(
+  const hash = typedHash(
     { name: 'Multisig', version: '1', chainId: proposal.chain_id, verifyingContract: vault },
     ACTION_TYPES,
     { vault, action: input.action, txHash, issuedAt: input.issued_at },
   );
   let signer;
-  try { signer = ethers.recoverAddress(hash, input.signature); } catch (_) {}
+  try { signer = recoverAddress(hash, input.signature); } catch (_) {}
   check(signer, 'Signature could not be recovered');
   signer = signer.toLowerCase();
 
@@ -534,7 +558,7 @@ async function verifySignature(input, { getProposal, readVault, readOwner }) {
 
   const vault = p.address.toLowerCase();
   const signer = input.signer.toLowerCase();
-  const hash = ethers.TypedDataEncoder.hash(
+  const hash = typedHash(
     { name: 'Multisig', version: '1', chainId: p.chain_id, verifyingContract: vault },
     TYPES,
     { target: p.target.toLowerCase(), value, data: p.call_data.toLowerCase(), nonce: p.nonce },
@@ -542,7 +566,7 @@ async function verifySignature(input, { getProposal, readVault, readOwner }) {
   if (sigType === 'ecdsa') {
     check(/(1b|1c)$/i.test(input.signature), 'Noncanonical signature');
     let recovered;
-    try { recovered = ethers.recoverAddress(hash, input.signature); } catch (_) {}
+    try { recovered = recoverAddress(hash, input.signature); } catch (_) {}
     check(recovered && recovered.toLowerCase() === signer, 'Signature does not match the signer');
   } else {
     check(input.signature.toLowerCase() === senderSlot(signer), 'Invalid approval slot');
@@ -594,7 +618,7 @@ async function verifyReconcile(input, { getProposal, readVaultState }) {
   const vault = p.address.toLowerCase();
   // Rebuilt from the row's own fields, not read from its tx_hash column, so a
   // digest nobody verified cannot be used to ask about a different transaction.
-  const hash = ethers.TypedDataEncoder.hash(
+  const hash = typedHash(
     { name: 'Multisig', version: '1', chainId: p.chain_id, verifyingContract: vault },
     TYPES,
     { target: p.target.toLowerCase(), value, data: p.call_data.toLowerCase(), nonce: p.nonce },
@@ -694,7 +718,7 @@ async function verifyConfirm(input, { getProposal, readVaultState, readReceipt }
   check(/^(0|[1-9][0-9]{0,77})$/.test(value), 'Proposal value is not an integer');
 
   const vault = p.address.toLowerCase();
-  const hash = ethers.TypedDataEncoder.hash(
+  const hash = typedHash(
     { name: 'Multisig', version: '1', chainId: p.chain_id, verifyingContract: vault },
     TYPES,
     { target: p.target.toLowerCase(), value, data: p.call_data.toLowerCase(), nonce: p.nonce },
@@ -755,13 +779,13 @@ async function verifySession(input, _deps, now = Date.now()) {
   check(Number.isInteger(input.chain_id) && input.chain_id > 0, 'Invalid chain id');
 
   const address = input.address.toLowerCase();
-  const hash = ethers.TypedDataEncoder.hash(
+  const hash = typedHash(
     { name: 'Multisig', version: '1', chainId: input.chain_id },
     SESSION_TYPES,
     { address, issuedAt: input.issued_at },
   );
   let recovered;
-  try { recovered = ethers.recoverAddress(hash, input.signature); } catch (_) {}
+  try { recovered = recoverAddress(hash, input.signature); } catch (_) {}
   check(recovered && recovered.toLowerCase() === address, 'Signature does not match the address');
   return address;
 }
@@ -883,7 +907,7 @@ function dependencies({ postgrestUrl, jwtSecret, rpcUrls, pqExecutors = DEFAULT_
         threshold: cfg ? Number(cfg[0]) : 0, nonce: cfg ? Number(cfg[1]) : 0,
         epoch: cfg ? Number(cfg[2]) : 0, ecdsaThreshold: cfg ? Number(cfg[3]) : 0,
         keys: keys ? Array.from(keys[0]).map(k => ({
-          verifier: String(k[0]).toLowerCase(), id: String(k[1]).toLowerCase(), publicKey: String(k[2]).toLowerCase(),
+          verifier: String(k.verifier).toLowerCase(), id: String(k.id).toLowerCase(), publicKey: String(k.publicKey).toLowerCase(),
         })) : [],
       };
     },
@@ -1469,4 +1493,4 @@ if (require.main === module) {
 }
 
 module.exports = { verifyPQKey, PQ_KEY_TYPES, verifyPQProposal, verifyPQSignature, pqDigest, pqIface,
-  PQ_EXECUTE_TYPES, PQ_CANCEL_TYPES, PQ_CANCEL_WALLET_TYPES, PQ_LOCK_TYPES, DEFAULT_PQ_EXECUTORS, PQ_BODY_LIMIT, BODY_LIMIT, saveTacSend, saveNoteKey, saveBitcoinVault, btcOwner, admitBitcoinProposal, verifyHandle, verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, ethers, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface };
+  PQ_EXECUTE_TYPES, PQ_CANCEL_TYPES, PQ_CANCEL_WALLET_TYPES, PQ_LOCK_TYPES, DEFAULT_PQ_EXECUTORS, PQ_BODY_LIMIT, BODY_LIMIT, saveTacSend, saveNoteKey, saveBitcoinVault, btcOwner, admitBitcoinProposal, verifyHandle, verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, viem, ox, typedHash, recoverAddress, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface };

@@ -3,7 +3,7 @@
 //   node --test test/targetsum.test.js
 //   UPDATE_FIXTURES=1 node --test test/targetsum.test.js   (rewrite the vector)
 //
-// dapp/targetsum.js runs in a sandbox next to the vendored ethers and
+// dapp/targetsum.js runs in a sandbox next to the vendored viem and
 // dapp/hashsig.js, the way the page loads them. Defended here:
 //
 // 1. It agrees with the contract. test/fixtures/targetsum-vector.json is
@@ -11,7 +11,7 @@
 //    test/TargetSum.t.sol checks the same file against the Solidity reference
 //    signer and the on-chain verifier.
 // 2. Its byte encodings are the ABI encodings the verifier parses (checked
-//    against ethers' AbiCoder), and its byte-level verifier refuses the same
+//    against viem's ABI encoder), and its byte-level verifier refuses the same
 //    malformed inputs the contract does.
 // 3. A signature never exists before its leaf is persisted, and the rest of
 //    hashsig.js's state discipline holds.
@@ -29,15 +29,16 @@ const FIXTURE = path.join(__dirname, 'fixtures', 'targetsum-vector.json');
 const sandbox = { crypto: webcrypto, console };
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'hashsig.js'), 'utf8'), sandbox);
 vm.runInContext(fs.readFileSync(path.join(ROOT, 'dapp', 'targetsum.js'), 'utf8'), sandbox);
-const { TargetSum, HashSig, ethers } = sandbox;
+const { TargetSum, HashSig, viem } = sandbox;
 
 const plain = (v) => JSON.parse(JSON.stringify(v));
-const id = (s) => ethers.keccak256(ethers.toUtf8Bytes(s));
-const coder = ethers.AbiCoder.defaultAbiCoder();
+const id = (s) => viem.keccak256(viem.stringToHex(s));
+const coder = { encode: (types, values) => viem.encodeAbiParameters(types.map(type => ({ type })), values) };
 
 const KEY = TargetSum.generate({ height: 3, secret: id('targetsum vector secret'), seed: id('targetsum vector seed') });
 const noop = async () => {};
@@ -381,9 +382,9 @@ test('skip advances and clamps at capacity', () => {
 });
 
 test('ABI encodes a verify call', async () => {
-  const iface = new ethers.Interface(TargetSum.ABI);
+  const abi = viem.parseAbi(TargetSum.ABI);
   const { signature } = await TargetSum.sign(KEY, id('abi'), { persist: noop });
-  const data = iface.encodeFunctionData('verify', [TargetSum.encodePublicKey(KEY), id('abi'), signature]);
+  const data = viem.encodeFunctionData({ abi, functionName: 'verify', args: [TargetSum.encodePublicKey(KEY), id('abi'), signature] });
   assert.match(data, /^0x[0-9a-f]+$/);
 });
 

@@ -28,11 +28,11 @@
 // moment any signature made with it has left the device, whether or not it ever
 // lands on chain — the contract burns only the leaves it sees.
 //
-// keccak256 is implemented here over bytes rather than taken from ethers: the
-// signer hashes about a million times to build a height-10 tree, and ethers'
+// keccak256 is implemented here over bytes rather than taken from viem: the
+// signer hashes about a million times to build a height-10 tree, and a
 // hex-string interface costs roughly ten times the permutation itself. It is
-// tested against ethers.keccak256 in test/hashsig.test.js. ethers is still used,
-// lazily, for the EIP-712 digests.
+// tested against viem.keccak256 in test/hashsig.test.js. viem is still used,
+// lazily, for the EIP-712 digests and the ABI encodings.
 
 (function (root) {
   'use strict';
@@ -515,8 +515,8 @@
 
   // ── contract surface ──────────────────────────────────────────────────
 
-  const KEY_TUPLE = 'tuple(bytes32 seed, bytes32 root, uint8 height)';
-  const SIG_TUPLE = 'tuple(uint256 key, uint256 leaf, bytes32 r, bytes32[67] chain, bytes32[] path)';
+  const KEY_TUPLE = '(bytes32 seed, bytes32 root, uint8 height)';
+  const SIG_TUPLE = '(uint256 key, uint256 leaf, bytes32 r, bytes32[67] chain, bytes32[] path)';
 
   const ABI = [
     'function configure(' + KEY_TUPLE + '[] keys, uint16 threshold, uint32 delay, address[] ecdsaSigners, uint16 ecdsaThreshold)',
@@ -615,20 +615,29 @@
   }
 
   function hashTyped(t) {
-    return root.ethers.TypedDataEncoder.hash(t.domain, t.types, t.message);
+  // viem hashes a `bytes` value that is not hex as its UTF-8 text, and pads an
+  // odd-length one, where ethers (and the contracts' callers) refused both. A
+  // malformed row must fail to produce a digest, not produce a different one.
+  (function walk(type, v) {
+    const arr = /^(.*)\[\d*\]$/.exec(type);
+    if (arr) return v.forEach((x) => walk(arr[1], x));
+    if (type === 'bytes' && !/^0x([0-9a-fA-F]{2})*$/.test(v)) throw new Error('EIP-712 bytes value is not hex');
+    for (const f of t.types[type] || []) walk(f.type, v[f.name]);
+  })(t.primaryType, t.message);
+    return root.viem.hashTypedData(t);
   }
 
-  /** EIP-712 digest HashSigExecutor.getExecuteHash computes. Needs ethers. */
+  /** EIP-712 digest HashSigExecutor.getExecuteHash computes. Needs viem. */
   function executeDigest(p) {
     return hashTyped(executeTypedData(p));
   }
 
-  /** EIP-712 digest HashSigExecutor.getCancelHash computes. Needs ethers. */
+  /** EIP-712 digest HashSigExecutor.getCancelHash computes. Needs viem. */
   function cancelDigest(p) {
     return hashTyped(cancelTypedData(p));
   }
 
-  /** EIP-712 digest HashSigExecutor.getCancelWalletHash computes. Needs ethers. */
+  /** EIP-712 digest HashSigExecutor.getCancelWalletHash computes. Needs viem. */
   function cancelWalletDigest(p) {
     return hashTyped(cancelWalletTypedData(p));
   }
@@ -638,13 +647,13 @@
 
   /** publicKey bytes for a PQExecutor KeyInput: abi.encode(seed, root, uint8 height). */
   function encodePublicKey(key) {
-    return root.ethers.AbiCoder.defaultAbiCoder().encode(['bytes32', 'bytes32', 'uint8'], [key.seed, key.root, key.height]);
+    return root.viem.encodeAbiParameters(root.viem.parseAbiParameters('bytes32, bytes32, uint8'), [key.seed, key.root, key.height]);
   }
 
   /** signature bytes for a PQExecutor Sig: abi.encode(leaf, r, bytes32[67] chain, bytes32[] path). */
   function encodeSignature(sig) {
-    return root.ethers.AbiCoder.defaultAbiCoder().encode(
-      ['uint256', 'bytes32', 'bytes32[67]', 'bytes32[]'], [sig.leaf, sig.r, sig.chain, sig.path]
+    return root.viem.encodeAbiParameters(
+      root.viem.parseAbiParameters('uint256, bytes32, bytes32[67], bytes32[]'), [sig.leaf, sig.r, sig.chain, sig.path]
     );
   }
 

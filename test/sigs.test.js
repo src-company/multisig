@@ -30,13 +30,13 @@
 // proposal matures first, and the brake is gone. The sender slot is what stops
 // that, and packSigsBound is where it is or is not applied.
 //
-// Recovery itself is ethers' and is stood in for, the way deploy.test.js stands
-// in for getCreate2Address — what is asserted here is this app's filtering and
+// Recovery itself is ox's and is stood in for, the way deploy.test.js stands
+// in for getContractAddress — what is asserted here is this app's filtering and
 // packing, not the curve. The stand-in is not a constant, though: a fake
 // signature carries the address it was made by AND the digest it was made over,
 // and recovery fails when the digest does not match. That is the property the
 // real one has and the property everything below depends on, so it is the one
-// the stand-in keeps. The EIP-712 digest is computed with the real ethers, so
+// the stand-in keeps. The EIP-712 digest is computed with the real viem, so
 // the domain and the type binding are not stood in for at all.
 
 const { test } = require('node:test');
@@ -79,7 +79,7 @@ function grab(name) {
 const NEEDED = [
   'MULTISIG_ABI', 'EIP712_DOMAIN', 'EIP712_TYPES',
   'canonicalSigV', 'senderSlot', 'sigSlot', 'pickSigs', 'packSigs', 'packSigsBound',
-  'senderSig', 'verifySigs', 'collectSigs',
+  'senderSig', 'verifySigs', 'collectSigs', 'eip712',
 ];
 
 const OWNERS = [
@@ -108,17 +108,12 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
-
-// The bundle exports through non-writable accessors, so `ethers.Contract` cannot
-// be replaced in place. A flat copy of the same values can be, and packSigsBound
-// reads the chain through exactly that one name — which is the only call in this
-// suite that would otherwise need a network.
-sandbox.ethers = Object.fromEntries(Object.keys(sandbox.ethers).map(k => [k, sandbox.ethers[k]]));
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 
 // The one thing stood in for. recoverCached is the app's memo around
-// ethers.recoverAddress; here it reads the address and the digest back out of
+// recoverAddress; here it reads the address and the digest back out of
 // the stand-in signature and refuses when the digest is not the one asked about
 // — a signature that recovers to a different address than the row claims is
 // exactly what verifySigs exists to drop.
@@ -128,7 +123,7 @@ vm.runInContext(`
     const addr = '0x' + sig.slice(2, 42);
     const over = '0x' + sig.slice(42, 106);
     if (over.toLowerCase() !== String(digest).toLowerCase()) return '0x' + 'de'.repeat(20);
-    return ethers.getAddress(addr);
+    return viem.getAddress(addr);
   }
 `, sandbox);
 
@@ -139,13 +134,13 @@ for (const n of NEEDED) {
 }
 
 const {
-  ethers, senderSlot, sigSlot, pickSigs, packSigs, packSigsBound, senderSig,
+  viem, senderSlot, sigSlot, pickSigs, packSigs, packSigsBound, senderSig,
   verifySigs, collectSigs, EIP712_DOMAIN, EIP712_TYPES,
 } = sandbox;
 
 const domain = { ...EIP712_DOMAIN, chainId: 1, verifyingContract: VAULT };
 const message = (o) => Object.assign({ target: A, value: 0n, data: '0x', nonce: 3 }, o);
-const digestOf = (msg) => ethers.TypedDataEncoder.hash(domain, EIP712_TYPES, msg);
+const digestOf = (msg) => viem.hashTypedData({ domain, types: EIP712_TYPES, primaryType: 'Execute', message: msg });
 
 const MSG = message();
 const DIGEST = digestOf(MSG);
@@ -197,7 +192,7 @@ test('an ECDSA slot must be exactly 65 bytes, and names the signer when it is no
 
 // ── the v byte is the slot's TYPE, not a detail of the curve ───────
 
-// ethers normalises v ∈ {0x00, 0x01, 0xfe, 0xff} to 27/28 and recovers the SAME
+// ox normalises v ∈ {0x00, 0x01, 0xfe, 0xff} to 27/28 and recovers the SAME
 // address, so recovery alone cannot tell a canonical signature from one of
 // these. The vault does not normalise: execute() reads `sigs[o+64] == 0` as
 // "this slot is an approval, the first 32 bytes are an owner address", and
@@ -303,8 +298,9 @@ test('an on-chain approval for this hash is the one case where the slot buys not
   // anyone, so the binding is not a binding. Read it rather than assume — this
   // is the emergency path.
   const sigs = [signed(A), signed(B)];
-  sandbox.provider = {};
-  sandbox.ethers.Contract = function () { return { approved: async () => true }; };
+  // packSigsBound reads approved() through the page's provider: the one call in
+  // this suite that would otherwise need a network.
+  sandbox.provider = { request: async () => viem.encodeAbiParameters([{ type: 'bool' }], [true]) };
   const r = await packSigsBound(sigs, A, VAULT, DIGEST);
   assert.equal(r.bound, false);
   assert.match(r.why, /ON-CHAIN APPROVAL/);
@@ -313,8 +309,7 @@ test('an on-chain approval for this hash is the one case where the slot buys not
 
 test('a chain that will not answer binds anyway, because the worst case is a revert', async () => {
   const sigs = [signed(A), signed(B)];
-  sandbox.provider = {};
-  sandbox.ethers.Contract = function () { return { approved: async () => { throw new Error('rpc down'); } }; };
+  sandbox.provider = { request: async () => { throw new Error('rpc down'); } };
   const r = await packSigsBound(sigs, A, VAULT, DIGEST);
   assert.equal(r.bound, true, 'an unreadable chain dropped the binding instead of keeping it');
   assert.equal(r.packed, '0x' + senderSlot(A) + sigSlot(sigs[1]));
@@ -359,8 +354,8 @@ test('the digest is bound to the chain and to the vault, not just to the call', 
   // one chain would execute against its clone on another.
   const elsewhere = { ...EIP712_DOMAIN, chainId: 8453, verifyingContract: VAULT };
   const otherVault = { ...EIP712_DOMAIN, chainId: 1, verifyingContract: STRANGER };
-  assert.notEqual(ethers.TypedDataEncoder.hash(elsewhere, EIP712_TYPES, MSG), DIGEST);
-  assert.notEqual(ethers.TypedDataEncoder.hash(otherVault, EIP712_TYPES, MSG), DIGEST);
+  assert.notEqual(viem.hashTypedData({ domain: elsewhere, types: EIP712_TYPES, primaryType: 'Execute', message: MSG }), DIGEST);
+  assert.notEqual(viem.hashTypedData({ domain: otherVault, types: EIP712_TYPES, primaryType: 'Execute', message: MSG }), DIGEST);
   assert.deepEqual(verifySigs([signed(A)], elsewhere, EIP712_TYPES, MSG, OWNERS), []);
   assert.deepEqual(verifySigs([signed(A)], otherVault, EIP712_TYPES, MSG, OWNERS), []);
 });

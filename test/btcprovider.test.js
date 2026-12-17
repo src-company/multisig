@@ -2,7 +2,7 @@
 // The Ethereum key a Bitcoin wallet makes, offered to index.html as an EIP-1193
 // provider. No wallet window stands behind it, so its allowlist is the only
 // review a signature gets — and the allowlist has to hold against the struct a
-// caller actually hands ethers, not the name it declares.
+// caller actually hands viem, not the name it declares.
 
 const test = require('node:test');
 const assert = require('node:assert');
@@ -19,9 +19,9 @@ const c = {
 };
 c.window = c.top = c.globalThis = c;
 vm.createContext(c);
-for (const f of ['btc.min.js', 'bitcoin.js', 'ethers.slim.min.js', 'bitcoin-wallets.js'])
+for (const f of ['btc.min.js', 'bitcoin.js', 'viem.min.js', 'bitcoin-wallets.js'])
   vm.runInContext(fs.readFileSync(path.join(DAPP, f), 'utf8'), c, { filename: f });
-const { ethers } = c;
+const { viem, ox } = c;
 
 // A stand-in wallet: one account, one fixed 65-byte message signature. The key
 // derived from it is deterministic, which is all these tests need of it.
@@ -47,13 +47,13 @@ const sign = payload => provider.request({ method: 'eth_signTypedData_v4', param
 test('the app\'s own messages sign, and recover to the key', async () => {
   const message = { target: VAULT, value: '0', data: '0x', nonce: 3 };
   const sig = await sign({ domain, types: EXECUTE, primaryType: 'Execute', message });
-  const digest = ethers.TypedDataEncoder.hash(domain, EXECUTE, message);
-  assert.equal(ethers.recoverAddress(digest, sig).toLowerCase(), account);
+  const digest = viem.hashTypedData({ domain, types: EXECUTE, primaryType: 'Execute', message });
+  assert.equal(ox.Secp256k1.recoverAddress({ payload: digest, signature: ox.Signature.fromHex(sig) }).toLowerCase(), account);
 });
 
 test('a declared primary type cannot carry a different struct', async () => {
   // Declared Session, which skips the chain check; the struct is the one the
-  // vault's ERC-1271 path accepts. ethers hashes the struct, so this was a
+  // vault's ERC-1271 path accepts. A typed-data hasher hashes the struct, so this was a
   // signature over SafeMessage on any chain.
   const safe = { domain: { ...domain, chainId: 8453 }, types: { SafeMessage: [{ name: 'hash', type: 'bytes32' }] },
     primaryType: 'Session', message: { hash: '0x' + 'ab'.repeat(32) } };

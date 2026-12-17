@@ -319,8 +319,11 @@ which routes the deployment through
 
 On Ethereum, Admin has a **QUANTUM** tab for moving a vault to
 [`PQExecutor`](../protocol/modules.md#pqexecutor), the hash-based (post-quantum)
-executor. The tab loads its scripts only when opened (`hashsig.js`, the
-vendored SLH-DSA bundle and `pqexecutor.js`). It does nothing on a chain until
+executor. The tab loads its scripts only when opened (`hashsig.js`,
+`slhdsa.min.js` and `pqexecutor.js`). `slhdsa.min.js` is SLH-DSA-SHA2-128s
+(FIPS 205) from ox's WebAssembly build of slhdsa-c, vendored as one file with
+its rebuild recipe in its header; its keys and signatures are the same bytes
+the earlier @noble/post-quantum bundle produced. It does nothing on a chain until
 `PQExecutor` is deployed there and listed in `pqexecutor.js`.
 
 The flow, in this first phase:
@@ -370,8 +373,8 @@ operate it.
   lapsed, closed, stale or expired, read from the executor's queue, nonce and
   epoch.
 - **New transaction.** Enter a target, an amount and optional calldata. The
-  app signs with your post-quantum key, which takes a few seconds in the
-  browser. If you are a hybrid signer, your wallet also signs the same typed
+  app signs with your post-quantum key, which takes up to a few seconds in
+  the browser. If you are a hybrid signer, your wallet also signs the same typed
   data.
 - **The other actions:**
   - **Sign** adds your signatures to someone else's proposal.

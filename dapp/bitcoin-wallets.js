@@ -233,9 +233,8 @@ function walletConnect(){
 
 // ── AS AN ETHEREUM WALLET ──────────────────────────────────
 const RPCS = () => window.BitcoinVault.EVM_CHAINS;
-// The app's own messages, field for field, as index.html defines them. ethers
-// takes the primary type from `types`, not from the `primaryType` a caller
-// declares, so checking the declared name alone left `types` free: declared
+// The app's own messages, field for field, as index.html defines them.
+// Checking the declared `primaryType` alone would leave `types` free: declared
 // Session, which also skips the chain check, over any struct at all, including
 // the SafeMessage the vault itself accepts through ERC-1271. Pinned whole, the
 // struct can only be one of these four.
@@ -306,7 +305,7 @@ function providerFor(wallet){
           const rest = domain?.name === 'Multisig' && appTypes(types, primaryType);
           if(!rest) throw refuse(4200, 'This wallet only signs this app\'s own messages');
           if(primaryType !== 'Session' && Number(domain.chainId) !== chain) throw refuse(4901, 'That message is for another chain');
-          const hash = window.ethers.TypedDataEncoder.hash(domain, rest, message);
+          const hash = window.viem.hashTypedData({ domain, types: rest, primaryType, message });
           return window.BitcoinVault.evmSignHash(window.btc.hex.decode(hash.slice(2)), k.evmPriv);
         }
         case 'eth_sendTransaction':

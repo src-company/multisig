@@ -15,14 +15,15 @@ const { webcrypto, createECDH } = require('node:crypto');
 const { Readable } = require('node:stream');
 const {
   verifyPQProposal, verifyPQSignature, pqDigest, createHandler, dependencies, iface, pqIface,
-  DEFAULT_PQ_EXECUTORS, PQ_BODY_LIMIT, BODY_LIMIT, ethers,
+  DEFAULT_PQ_EXECUTORS, PQ_BODY_LIMIT, BODY_LIMIT, viem,
 } = require('../api/proposals.cjs');
 
 const sandbox = { crypto: webcrypto, console };
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-for (const f of ['ethers.slim.min.js', 'hashsig.js', 'pqexecutor.js']) {
+for (const f of ['viem.min.js', 'hashsig.js', 'pqexecutor.js']) {
   vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', f), 'utf8'), sandbox);
 }
 const { PQExec } = sandbox;
@@ -56,7 +57,7 @@ function publicKey(key) {
   curve.setPrivateKey(Buffer.from(hex(key), 'hex'));
   return curve.getPublicKey();
 }
-function address(key) { return '0x' + ethers.keccak256('0x' + publicKey(key).subarray(1).toString('hex')).slice(-40); }
+function address(key) { return '0x' + viem.keccak256('0x' + publicKey(key).subarray(1).toString('hex')).slice(-40); }
 function sign(hash, key = 1n) {
   const point = publicKey(2n);
   const r = BigInt('0x' + point.subarray(1, 33).toString('hex')) % N;
@@ -476,7 +477,9 @@ test('a small stored value read back as a JSON number still rebuilds the digest'
 
 test('readPQState reads executor, configs and keys at one block from the configured executor', async () => {
   const seen = [];
-  const coder = ethers.AbiCoder.defaultAbiCoder();
+  const coder = { encode: (types, values) => viem.encodeAbiParameters(types.map(type => ({ type })), values) };
+  const result_ = (name, values) => viem.encodeAbiParameters(viem.getAbiItem({ abi: pqIface.abi, name }).outputs, values);
+  const selector = name => viem.toFunctionSelector(viem.getAbiItem({ abi: pqIface.abi, name }));
   const fetcher = async (url, options) => {
     const { method, params } = JSON.parse(options.body);
     seen.push({ url, method, params });
@@ -486,15 +489,15 @@ test('readPQState reads executor, configs and keys at one block from the configu
     else {
       const [{ to, data }] = params;
       if (to === VAULT && data === iface.encodeFunctionData('executor', [])) result = coder.encode(['address'], [EXECUTOR]);
-      else if (data === pqIface.encodeFunctionData('configs', [VAULT])) result = pqIface.encodeFunctionResult('configs', [2, 5, 3, 1]);
-      else if (data === pqIface.encodeFunctionData('getKeys', [VAULT])) result = pqIface.encodeFunctionResult('getKeys', [KEYS.map(k => [k.verifier, k.id, k.publicKey, '0x' + '00'.repeat(32)])]);
-      else if (data.startsWith(pqIface.getFunction('verify').selector)) {
-        const [, digest] = pqIface.decodeFunctionData('verify', data);
+      else if (data === pqIface.encodeFunctionData('configs', [VAULT])) result = result_('configs', [2, 5, 3, 1]);
+      else if (data === pqIface.encodeFunctionData('getKeys', [VAULT])) result = result_('getKeys', [KEYS.map(k => ({ verifier: k.verifier, id: k.id, publicKey: k.publicKey, codehash: '0x' + '00'.repeat(32) }))]);
+      else if (data.startsWith(selector('verify'))) {
+        const [, digest] = viem.decodeFunctionData({ abi: pqIface.abi, data }).args;
         return { ok: true, text: async () => JSON.stringify(digest === '0x' + '00'.repeat(32)
           ? { jsonrpc: '2.0', id: 1, error: { code: 3, message: 'execution reverted' } }
-          : { jsonrpc: '2.0', id: 1, result: pqIface.encodeFunctionResult('verify', [digest === '0x' + '11'.repeat(32), 0]) }) };
+          : { jsonrpc: '2.0', id: 1, result: result_('verify', [digest === '0x' + '11'.repeat(32), 0n]) }) };
       }
-      else if (data.startsWith(pqIface.getFunction('isEcdsaSigner').selector)) result = coder.encode(['bool'], [true]);
+      else if (data.startsWith(selector('isEcdsaSigner'))) result = coder.encode(['bool'], [true]);
     }
     return { ok: true, text: async () => JSON.stringify({ jsonrpc: '2.0', id: 1, result }) };
   };

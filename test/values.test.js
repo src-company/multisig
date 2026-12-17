@@ -27,7 +27,7 @@
 //   fmtBal            a balance that is not zero must never print as zero, on a
 //                     screen whose whole subject is what a vault is holding.
 //
-// Real ethers, because formatUnits and parseEther are where the scaling actually
+// Real viem, because formatUnits and parseUnits are where the scaling actually
 // happens and a stand-in for them would be this suite testing its own opinion of
 // what a wei is.
 
@@ -84,8 +84,9 @@ const sandbox = {
 };
 sandbox.globalThis = sandbox;
 sandbox.window = sandbox;
+sandbox.TextEncoder = TextEncoder; sandbox.TextDecoder = TextDecoder;
 vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'ethers.slim.min.js'), 'utf8'), sandbox);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'dapp', 'viem.min.js'), 'utf8'), sandbox);
 
 const handOut = NEEDED.map(n => `globalThis[${JSON.stringify(n)}] = ${n};`).join('\n');
 vm.runInContext(NEEDED.map(grab).join('\n') + '\n' + handOut, sandbox);
@@ -202,7 +203,7 @@ test('a fraction longer than the token can hold is refused, not quietly shortene
   // the reasoning that truncating beats rounding up, which is true as far as it
   // goes. But neither is what happens next: this figure is only ever shown
   // under the amount field, and the submit path scales the SAME input with
-  // ethers.parseUnits, which throws "too many decimals for format" on it.
+  // parseAmount, which throws "too many decimals" on it.
   //
   // So the echo was displaying a number the proposal could never carry, and the
   // operator learnt the amount was unusable only after the wallet prompt. The

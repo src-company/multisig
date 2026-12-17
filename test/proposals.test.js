@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createECDH, createHmac } = require('node:crypto');
 const { Readable } = require('node:stream');
-const { verifyPQKey, PQ_KEY_TYPES, verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, ethers, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface } = require('../api/proposals.cjs');
+const { verifyPQKey, PQ_KEY_TYPES, verifyProposal, verifyMetadata, verifyAction, verifySignature, verifyReconcile, verifyRegistration, verifyConfirm, verifySession, createHandler, dependencies, serviceToken, senderSlot, viem, typedHash, TYPES, META_TYPES, ACTION_TYPES, SESSION_TYPES, iface } = require('../api/proposals.cjs');
 
 const WALLET_ID = '11111111-1111-4111-8111-111111111111';
 const VAULT = '0x2222222222222222222222222222222222222222';
@@ -23,7 +23,9 @@ function publicKey(key) {
   curve.setPrivateKey(Buffer.from(hex(key), 'hex'));
   return curve.getPublicKey();
 }
-function address(key) { return '0x' + ethers.keccak256('0x' + publicKey(key).subarray(1).toString('hex')).slice(-40); }
+// One return value, ABI-encoded the way the vault would answer the call.
+const encodeResult = (name, value) => viem.encodeAbiParameters(viem.getAbiItem({ abi: iface.abi, name }).outputs, [value]);
+function address(key) { return '0x' + viem.keccak256('0x' + publicKey(key).subarray(1).toString('hex')).slice(-40); }
 // Test-only ECDSA fixture signer. Fixed k=2 is deliberately confined to these
 // public test keys; NEVER use this helper for a real wallet or production key.
 function sign(hash, key = 1n) {
@@ -38,7 +40,7 @@ function proposal(overrides = {}, key = 1n) {
   const p = { p_wallet_id: WALLET_ID, p_chain_id: 1, p_nonce: 7,
     p_target: TARGET, p_value: '900719925474099312345', p_call_data: '0x1234',
     p_threshold: 2, p_proposed_by: address(key), p_description: 'test proposal', ...overrides };
-  p.p_tx_hash = ethers.TypedDataEncoder.hash({ name: 'Multisig', version: '1', chainId: p.p_chain_id, verifyingContract: VAULT }, TYPES,
+  p.p_tx_hash = typedHash({ name: 'Multisig', version: '1', chainId: p.p_chain_id, verifyingContract: VAULT }, TYPES,
     { target: p.p_target, value: p.p_value, data: p.p_call_data, nonce: p.p_nonce });
   p.p_signature = sign(p.p_tx_hash, key);
   return p;
@@ -183,8 +185,8 @@ test('backend uses configured RPC and one block, validates chain id, and sends J
     else if (rpc.method === 'eth_blockNumber') result = '0x123';
     else {
       assert.equal(rpc.params[1], '0x123');
-      const call = iface.parseTransaction({ data: rpc.params[0].data });
-      result = iface.encodeFunctionResult(call.name, [call.name === 'isOwner' ? true : call.name === 'threshold' ? 2 : 3]);
+      const call = viem.decodeFunctionData({ abi: iface.abi, data: rpc.params[0].data });
+      result = encodeResult(call.functionName, call.functionName === 'isOwner' ? true : call.functionName === 'threshold' ? 2 : 3);
     }
     return reply({ result });
   });
@@ -217,8 +219,8 @@ function wideDeps(sent) {
       if (url.endsWith('/rpc/signed_add_signature')) { sent.push(JSON.parse(options.body)); return reply(2); }
       const rpc = JSON.parse(options.body);
       if (rpc.method === 'eth_chainId') return reply({ result: '0x1' });
-      const call = iface.parseTransaction({ data: rpc.params[0].data });
-      return reply({ result: iface.encodeFunctionResult(call.name, [true]) });
+      const call = viem.decodeFunctionData({ abi: iface.abi, data: rpc.params[0].data });
+      return reply({ result: encodeResult(call.functionName, true) });
     });
 }
 
@@ -231,7 +233,7 @@ test('a value wider than 2^53 survives the read, so a co-signer is not refused',
 
   const sent = [];
   const live = wideDeps(sent);
-  const digest = ethers.TypedDataEncoder.hash(
+  const digest = typedHash(
     { name: 'Multisig', version: '1', chainId: 1, verifyingContract: VAULT }, TYPES,
     { target: TARGET, value: WIDE_VALUE, data: '0x1234', nonce: 7 });
   const res = await request({ tx_id: 'feedb392-54e6-48a8-b211-fff91dd1d2d8',
@@ -242,7 +244,7 @@ test('a value wider than 2^53 survives the read, so a co-signer is not refused',
 
   // And the rounded value is still refused, so this is a check and not a bypass:
   // a signature over ...592500 is a signature over a different transaction.
-  const rounded = ethers.TypedDataEncoder.hash(
+  const rounded = typedHash(
     { name: 'Multisig', version: '1', chainId: 1, verifyingContract: VAULT }, TYPES,
     { target: TARGET, value: '880300646278592500', data: '0x1234', nonce: 7 });
   assert.notEqual(rounded, digest);
@@ -269,7 +271,7 @@ const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 const OWNER = '0x4444444444444444444444444444444444444444';
 function metaHash(m) {
   const subject = (m.kind === 'label' ? m.subject : ZERO_ADDR).toLowerCase();
-  return ethers.TypedDataEncoder.hash(
+  return typedHash(
     { name: 'Multisig', version: '1', chainId: m.chainId ?? 1, verifyingContract: (m.vault ?? VAULT).toLowerCase() },
     META_TYPES,
     { vault: (m.vault ?? VAULT).toLowerCase(), subject, value: m.value, issuedAt: m.issued_at });
@@ -372,7 +374,7 @@ test('metadata length ceilings match the columns, and the RPC is never caller-ch
 // which is enough to hold a vault below quorum indefinitely. The signer is now
 // recovered, and the row removed is that signer's own.
 function actionHash(a) {
-  return ethers.TypedDataEncoder.hash(
+  return typedHash(
     { name: 'Multisig', version: '1', chainId: a.chainId ?? 1, verifyingContract: (a.vault ?? VAULT).toLowerCase() },
     ACTION_TYPES,
     { vault: (a.vault ?? VAULT).toLowerCase(), action: a.action, txHash: (a.txHash ?? TX_HASH).toLowerCase(), issuedAt: a.issued_at });
@@ -449,7 +451,7 @@ test('a metadata signature cannot be replayed as an unsign', async () => {
 // The digest is rebuilt from the stored proposal, so a signature is only
 // accepted for the exact terms the row records.
 function storedHash(p = STORED) {
-  return ethers.TypedDataEncoder.hash(
+  return typedHash(
     { name: 'Multisig', version: '1', chainId: p.chain_id, verifyingContract: p.address.toLowerCase() },
     TYPES,
     { target: p.target.toLowerCase(), value: String(p.value), data: p.call_data.toLowerCase(), nonce: p.nonce });
@@ -669,9 +671,9 @@ test('dependency methods survive being destructured out of the object', async ()
       const rpc = JSON.parse(options.body);
       if (rpc.method === 'eth_chainId') { chainIdCalls++; return reply({ result: '0x1' }); }
       if (rpc.method === 'eth_blockNumber') return reply({ result: '0x123' });
-      const call = iface.parseTransaction({ data: rpc.params[0].data });
-      return reply({ result: iface.encodeFunctionResult(call.name,
-        [call.name === 'isOwner' ? true : call.name === 'threshold' ? 2 : 3]) });
+      const call = viem.decodeFunctionData({ abi: iface.abi, data: rpc.params[0].data });
+      return reply({ result: encodeResult(call.functionName,
+        call.functionName === 'isOwner' ? true : call.functionName === 'threshold' ? 2 : 3) });
     });
   const { readOwner, readVault } = deps;
   assert.equal(await readOwner(1, VAULT, address(1n)), true);
@@ -683,7 +685,7 @@ test('dependency methods survive being destructured out of the object', async ()
 });
 
 // ── CHAIN-CONFIRMED STATUS ────────────────────────────────────────
-const EXEC_TOPIC = iface.getEvent('ExecutionSuccess').topicHash;
+const EXEC_TOPIC = viem.keccak256(viem.stringToHex('ExecutionSuccess(bytes32,uint256)'));
 const EXEC_TX = '0x' + '7'.repeat(64);
 
 test('an execution is confirmed by the vault own log, and the block is read back', async () => {
@@ -755,7 +757,7 @@ test('confirmation rejects bad shapes and settled proposals', async () => {
 // write of any kind, and what it may read is decided by the database's owner
 // rows, not by this endpoint.
 function sessionHash(a) {
-  return ethers.TypedDataEncoder.hash(
+  return typedHash(
     { name: 'Multisig', version: '1', chainId: a.chain_id ?? 1 },
     SESSION_TYPES, { address: a.address.toLowerCase(), issuedAt: a.issued_at });
 }
@@ -927,7 +929,7 @@ test('a vault is confirmed only for the owner who signed, and others are invited
 const PQ_VERIFIER = '0x' + '77'.repeat(20);
 const PQ_PUBLIC_KEY = '0x' + 'ab'.repeat(32);
 function pqKeyHash(m) {
-  return ethers.TypedDataEncoder.hash(
+  return typedHash(
     { name: 'Multisig', version: '1', chainId: 1, verifyingContract: VAULT.toLowerCase() },
     PQ_KEY_TYPES,
     { vault: VAULT.toLowerCase(), verifier: m.verifier.toLowerCase(), publicKey: m.public_key.toLowerCase(), issuedAt: m.issued_at },

@@ -69,7 +69,7 @@ const NEEDED = [
   // Lifted, not stubbed: whether two digests are the same digest however they
   // are cased is the whole of what settleCancelled decides on, so a copy of it
   // here would be asserting against this suite's idea of the comparison.
-  '_sameHash',
+  '_sameHash', 'isAddress',
 ];
 
 const YOU = '0x1111111111111111111111111111111111111111';
@@ -95,9 +95,9 @@ const sandbox = {
   _focusNonce: null,
   _focusVaultAddr: null,
   _rejectArmed: null,
-  ethers: {
+  viem: {
     isAddress: a => /^0x[0-9a-fA-F]{40}$/.test(a || ''),
-    ZeroAddress: '0x0000000000000000000000000000000000000000',
+    zeroAddress: '0x0000000000000000000000000000000000000000',
   },
   esc,
   jstr: s => esc(String(s).replace(/\\/g, '\\\\').replace(/'/g, "\\'")),
@@ -349,7 +349,7 @@ test('a vault with no executor says so rather than offering a cancel that cannot
   // call to an address holding no code does not revert — it mines, reports
   // success, and cancels nothing.
   vault(proposal({ eta: Math.floor(Date.now() / 1000) + 3600, approvals: { [YOU]: true, [THEM]: true } }),
-    { executor: sandbox.ethers.ZeroAddress, isTimelockExecutor: false });
+    { executor: sandbox.viem.zeroAddress, isTimelockExecutor: false });
   const html = draw();
   assert.doesNotMatch(html, /doCancel\(0,'proposal:[^']+'\)/);
   assert.match(html, /CANNOT CANCEL/);
